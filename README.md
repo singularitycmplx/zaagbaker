@@ -1,8 +1,6 @@
 <div align="center">
   <img src="docs/website-logo.svg" alt="ZAAGBAKER" width="280">
 
-  # ZAAGBAKER
-
   **Bake some tasty zaags, no ketamine required.**
 
   A modular synthesizer for hard dance kick drums — focused on zaags, but built to be versatile.
@@ -29,7 +27,7 @@ ZAAGBAKER puts kick design in your hands. Shape everything the way you want. Don
 | **Destroy** | Build a processing chain and bring on the distortion. |
 | **Explore** | Save and browse presets, preview sounds, and experiment with modulation. |
 
-The project builds both **ZAAGBAKER**, a VST3 instrument, and **ZAAGBAKER FX**, a VST3 effect.
+The project builds **ZAAGBAKER**, a VST3 instrument.
 
 ## Get ZAAGBAKER
 
@@ -66,7 +64,7 @@ Configure and build both plugins:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVST3SDK_DIR="$(pwd)/../vst3sdk"
-cmake --build build --target zaagbaker-plugin zaagbaker-effects --parallel
+cmake --build build --target zaagbaker-plugin --parallel
 ```
 
 The VST3 bundles are in `build/bundles/`. Copy the desired `.vst3` folders to `~/.vst3/` and rescan plugins in your DAW.
@@ -85,7 +83,7 @@ Set `VCPKG_ROOT` to your vcpkg directory if it is not already set. From the proj
 cmake -S . -B build -A x64 `
   "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
   "-DVST3SDK_DIR=$PWD\..\vst3sdk"
-cmake --build build --config Release --target zaagbaker-plugin zaagbaker-effects --parallel
+cmake --build build --config Release --target zaagbaker-plugin --parallel
 ```
 
 The VST3 bundles are in `build\bundles\`. Copy the desired `.vst3` folders to a VST3 location scanned by your DAW, such as `%LOCALAPPDATA%\Programs\Common\VST3`, and rescan. Builds using dynamic vcpkg dependencies also need their runtime DLLs available to the host.
