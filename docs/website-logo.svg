@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 72" role="img" aria-label="ZAAGBAKER">
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="130" y2="72" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ff77aa"/><stop offset="1" stop-color="#c5b3ff"/>
+    </linearGradient>
+    <linearGradient id="bread" x1="0" y1="15" x2="0" y2="35" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#f5d49a"/><stop offset=".55" stop-color="#e7b977"/><stop offset="1" stop-color="#cd9857"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(-39 0)">
+    <path fill="url(#bread)" stroke="#a96b38" stroke-width="1.5" stroke-linejoin="round" d="M80 29C84 22 94 19 108 17C120 15 134 14 145 16C151 17 154 19 155 21L155 31L151 31L148 35L145 31L141 35L138 31L134 35L131 31L127 35L124 31L120 35L117 31L113 35L110 31L106 35L103 31L99 35L96 31L92 35L89 31L86 35L83 31L80 34Z"/>
+    <g transform="translate(164.5 23.5) rotate(90) scale(0.7) translate(-168.5 -20)">
+      <path fill="#d9434d" fill-rule="evenodd" stroke="#8f1f2a" stroke-width="1.4" stroke-linejoin="round" d="M152 31L152 14C152 8 157 5 164 5L174 5C181 5 185 9 185 16C185 22 183 26 181 29C180 33 177 35 173 35L156 35Z M162 12L172 12C175 12 176 13 176 16L176 18C176 21 175 22 172 22L162 22C160 22 159 21 159 18L159 16C159 13 160 12 162 12Z"/>
+      <path fill="none" stroke="#ff9aa0" stroke-width="1" stroke-linecap="round" opacity=".7" d="M158 8.5C165 7.5 176 7.5 181 11"/>
+      <circle cx="157" cy="29" r="1.5" fill="#2a1414"/><circle cx="179" cy="27" r="1.5" fill="#2a1414"/>
+    </g>
+  </g>
+  <g fill="none" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round">
+    <g transform="translate(4 5) scale(1.12)" stroke="#f5f5ff">
+      <path d="M0 0H14L0 22H14"/><path d="M19 22L26 0L33 22M22 15H30"/>
+      <path d="M38 22L45 0L52 22M41 15H49"/><path d="M71 4C69 1 67 0 64 0C59 0 57 5 57 11C57 17 59 22 64 22C68 22 71 19 71 15V12H65"/>
+    </g>
+    <g transform="translate(4 40) scale(1.12)" stroke="url(#ink)">
+      <path d="M0 0V22H8C12 22 14 19.5 14 16.5C14 13.5 12 11 8 11H0M8 11C11 11 13 8.5 13 5.5C13 2.5 11 0 8 0H0"/>
+      <path d="M19 22L26 0L33 22M22 15H30"/><path d="M38 0V22M51 0L38 13M43 9L52 22"/>
+      <path d="M70 0H57V22H70M57 11H67"/><path d="M76 22V0H84C88 0 90 2.5 90 6C90 9.5 88 12 84 12H76M83 12L90 22"/><path d="M97 21.8V22"/>
+    </g>
+  </g>
+</svg>
