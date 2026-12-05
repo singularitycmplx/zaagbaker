@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="{{W}}" height="{{H}}" viewBox="0 0 {{W}} {{H}}">
+  <defs>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="{{top}}" stop-opacity="{{top_a}}"/>
+      <stop offset="1" stop-color="{{bottom}}" stop-opacity="{{bottom_a}}"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="{{gloss}}"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="{{x}}" y="{{y}}" width="{{w}}" height="{{h}}" rx="{{r}}" fill="url(#fill)" stroke="{{edge}}" stroke-opacity="{{edge_a}}" stroke-width="1"/>
+  <rect x="{{gx}}" y="{{gy}}" width="{{gw}}" height="{{gh}}" rx="{{gr}}" fill="url(#gloss)"/>
+</svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="{{S}}" height="{{S}}" viewBox="0 0 {{S}} {{S}}">
+  <!-- Where modulation has an EQ point right now: a faint copy of its dot with a white ring. -->
+  <circle cx="{{c}}" cy="{{c}}" r="{{halo}}" fill="{{color}}" fill-opacity="0.14"/>
+  <circle cx="{{c}}" cy="{{c}}" r="{{r}}" fill="{{color}}" fill-opacity="0.42" stroke="{{ring}}" stroke-opacity="0.78" stroke-width="1.3"/>
+</svg>

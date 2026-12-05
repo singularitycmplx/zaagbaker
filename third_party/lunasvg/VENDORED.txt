@@ -1,0 +1,4 @@
+lunasvg v3.5.0, commit 83c58df8103dc7dca423dfd824992af94d49bed6
+https://github.com/sammycage/lunasvg
+Copied unmodified: include/, source/, plutovg/{include,source}, licenses.
+Built by ../../cmake/lunasvg.cmake (upstream CMake files are not used).

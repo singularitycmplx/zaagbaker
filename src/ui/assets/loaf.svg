@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="188" height="72" viewBox="0 0 188 72">
+  <defs>
+    <linearGradient id="bread" gradientUnits="userSpaceOnUse" x1="0" y1="15" x2="0" y2="35">
+      <stop offset="0" stop-color="#f5d49a"/>
+      <stop offset="0.55" stop-color="#e7b977"/>
+      <stop offset="1" stop-color="#cd9857"/>
+    </linearGradient>
+  </defs>
+  <!-- The blade. -->
+  <path fill="url(#bread)" stroke="#a96b38" stroke-width="1.5" stroke-linejoin="round" d="M80 29C84 22 94 19 108 17C120 15 134 14 145 16C151 17 154 19 155 21L155 31L151 31L148 35L145 31L141 35L138 31L134 35L131 31L127 35L124 31L120 35L117 31L113 35L110 31L106 35L103 31L99 35L96 31L92 35L89 31L86 35L83 31L80 34Z"/>
+  <!-- A rounded red grip, as on a hand saw: a hand-hole cut through it and two fasteners.
+       Turned 90 degrees clockwise about its centre, and a little smaller. -->
+  <g transform="translate(164.5 23.5) rotate(90) scale(0.7) translate(-168.5 -20)">
+  <path fill="#d9434d" fill-rule="evenodd" stroke="#8f1f2a" stroke-width="1.4" stroke-linejoin="round" d="M152 31L152 14C152 8 157 5 164 5L174 5C181 5 185 9 185 16C185 22 183 26 181 29C180 33 177 35 173 35L156 35Z M162 12L172 12C175 12 176 13 176 16L176 18C176 21 175 22 172 22L162 22C160 22 159 21 159 18L159 16C159 13 160 12 162 12Z"/>
+  <path fill="none" stroke="#ff9aa0" stroke-width="1" stroke-linecap="round" opacity="0.7" d="M158 8.5C165 7.5 176 7.5 181 11"/>
+  <circle cx="157" cy="29" r="1.5" fill="#2a1414"/>
+  <circle cx="179" cy="27" r="1.5" fill="#2a1414"/>
+  </g>
+</svg>

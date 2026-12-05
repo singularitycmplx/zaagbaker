@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="{{W}}" height="{{H}}" viewBox="0 0 {{W}} {{H}}">
+  <defs>
+    <linearGradient id="tint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="{{shine}}" stop-opacity="{{tint_top}}"/>
+      <stop offset="1" stop-color="{{shine}}" stop-opacity="{{tint_bottom}}"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="{{shine}}" stop-opacity="{{edge_top}}"/>
+      <stop offset="0.45" stop-color="{{shine}}" stop-opacity="{{edge_mid}}"/>
+      <stop offset="1" stop-color="{{primary}}" stop-opacity="{{edge_accent}}"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="{{wi}}" height="{{hi}}" rx="{{r}}" fill="{{background}}" fill-opacity="{{veil}}"/>
+  <rect x="0.5" y="0.5" width="{{wi}}" height="{{hi}}" rx="{{r}}" fill="url(#tint)" stroke="url(#edge)" stroke-width="1"/>
+</svg>

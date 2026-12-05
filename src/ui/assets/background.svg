@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="{{W}}" height="{{H}}" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="g1" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="{{primary}}" stop-opacity="{{glow}}"/>
+      <stop offset="1" stop-color="{{primary}}" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="{{secondary}}" stop-opacity="{{glow}}"/>
+      <stop offset="1" stop-color="{{secondary}}" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g3" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="{{tertiary}}" stop-opacity="{{glow}}"/>
+      <stop offset="1" stop-color="{{tertiary}}" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="saw" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="{{primary}}"/>
+      <stop offset="0.55" stop-color="{{tertiary}}"/>
+      <stop offset="1" stop-color="{{secondary}}"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="800" fill="{{background}}"/>
+  <ellipse cx="150" cy="110" rx="560" ry="430" fill="url(#g1)"/>
+  <ellipse cx="1120" cy="260" rx="520" ry="500" fill="url(#g2)"/>
+  <ellipse cx="520" cy="800" rx="640" ry="440" fill="url(#g3)"/>
+  <!-- Hard-edged shapes: they are what the frosted glass visibly blurs. -->
+  <circle cx="300" cy="330" r="130" fill="{{primary}}" fill-opacity="{{shape}}"/>
+  <circle cx="930" cy="620" r="170" fill="{{secondary}}" fill-opacity="{{shape}}"/>
+  <circle cx="780" cy="70" r="96" fill="{{tertiary}}" fill-opacity="{{shape}}"/>
+  <path fill="url(#saw)" fill-opacity="{{shape}}"
+        d="M-20 640 L110 520 L110 610 L240 490 L240 580 L370 460 L370 550 L500 430 L500 520 L630 400 L630 490 L760 370 L760 460 L890 340 L890 430 L1020 310 L1020 400 L1150 280 L1150 370 L1220 306 L1220 392 L-20 730 Z"/>
+</svg>

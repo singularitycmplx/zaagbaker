@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="{{S}}" height="{{S}}" viewBox="0 0 {{S}} {{S}}">
+  <defs>
+    <linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="0" y1="{{S}}" x2="{{S}}" y2="0">
+      <stop offset="0" stop-color="{{from}}"/>
+      <stop offset="1" stop-color="{{to}}"/>
+    </linearGradient>
+  </defs>
+  <path d="{{arc}}" fill="none" stroke="url(#lit)" stroke-width="{{stroke}}" stroke-linecap="round"/>
+</svg>

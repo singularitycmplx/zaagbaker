@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="188" height="72" viewBox="0 0 188 72">
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="130" y2="72">
+      <stop offset="0" stop-color="{{primary}}"/>
+      <stop offset="1" stop-color="{{tertiary}}"/>
+    </linearGradient>
+    <linearGradient id="bread" gradientUnits="userSpaceOnUse" x1="0" y1="15" x2="0" y2="35">
+      <stop offset="0" stop-color="#f5d49a"/>
+      <stop offset="0.55" stop-color="#e7b977"/>
+      <stop offset="1" stop-color="#cd9857"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round">
+    <!-- ZAAG -->
+    <g transform="translate(4 5) scale(1.12)" stroke="{{text}}">
+      <path d="M0 0H14L0 22H14"/>
+      <path d="M19 22L26 0L33 22M22 15H30"/>
+      <path d="M38 22L45 0L52 22M41 15H49"/>
+      <path d="M71 4C69 1 67 0 64 0C59 0 57 5 57 11C57 17 59 22 64 22C68 22 71 19 71 15V12H65"/>
+    </g>
+    <!-- BAKER. -->
+    <g transform="translate(4 40) scale(1.12)" stroke="url(#ink)">
+      <path d="M0 0V22H8C12 22 14 19.5 14 16.5C14 13.5 12 11 8 11H0M8 11C11 11 13 8.5 13 5.5C13 2.5 11 0 8 0H0"/>
+      <path d="M19 22L26 0L33 22M22 15H30"/>
+      <path d="M38 0V22M51 0L38 13M43 9L52 22"/>
+      <path d="M70 0H57V22H70M57 11H67"/>
+      <path d="M76 22V0H84C88 0 90 2.5 90 6C90 9.5 88 12 84 12H76M83 12L90 22"/>
+      <path d="M97 21.8V22"/>
+    </g>
+  </g>
+</svg>
