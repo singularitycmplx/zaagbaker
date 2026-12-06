@@ -7,7 +7,7 @@
 
   [![Format: VST3](https://img.shields.io/badge/format-VST3-ff416c?style=for-the-badge)](#build-from-source)
   [![Platforms: Windows and Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-7c3aed?style=for-the-badge)](#build-from-source)
-  [![Releases](https://img.shields.io/badge/releases-coming%20soon-00bfa6?style=for-the-badge)](https://github.com/singularitycmplx/zaagbaker/releases)
+  [![Releases](https://img.shields.io/badge/releases-download-00bfa6?style=for-the-badge)](https://github.com/singularitycmplx/zaagbaker/releases)
 
   [**Releases**](https://github.com/singularitycmplx/zaagbaker/releases) · [**Features**](#the-rack) · [**Build from source**](#build-from-source)
 </div>
@@ -31,7 +31,7 @@ The project builds **ZAAGBAKER**, a VST3 instrument.
 
 ## Get ZAAGBAKER
 
-Prebuilt downloads are planned. When available, you'll find them on the [GitHub releases page](https://github.com/singularitycmplx/zaagbaker/releases). Until then, you can build from source below.
+Prebuilt Linux and Windows builds are available on the [GitHub releases page](https://github.com/singularitycmplx/zaagbaker/releases). You can also build from source below.
 
 ## Build from source
 
