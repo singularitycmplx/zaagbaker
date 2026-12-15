@@ -1,7 +1,7 @@
 #pragma once
-// kBuildId (generated on every build) distinguishes builds that share a version.
+// kBuildId identifies the source commit used for the build.
 #include "build_id.h"
 
 namespace zaagbaker {
-inline constexpr char kVersion[] = "0.4.0";
+inline constexpr char kVersion[] = "0.4.1";
 }

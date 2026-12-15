@@ -2,6 +2,11 @@
 
 The notable changes to ZAAGBAKER, release by release.
 
+## 0.4.1
+
+- Fixed dragging Pitch Baker WAV samples into FL Studio on Windows.
+- Build identifiers now use the source Git commit instead of a random value.
+
 ## 0.4.0
 
 ### Fresh out of the oven

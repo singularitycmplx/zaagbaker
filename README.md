@@ -29,7 +29,11 @@ ZAAGBAKER puts kick design in your hands. Shape everything the way you want. Don
 
 The project builds **ZAAGBAKER**, a VST3 instrument.
 
-## What's new in 0.4.0
+## What's new in 0.4.1
+
+The 0.4.1 update fixes Pitch Baker sample dragging into FL Studio on Windows and identifies builds by source commit.
+
+### Highlights from 0.4.0
 
 - **Pitch Baker:** bake kicks across notes and drag WAVs into your workflow.
 - **Chord Resonator:** add chord-tuned resonance, with note-following and custom chords.

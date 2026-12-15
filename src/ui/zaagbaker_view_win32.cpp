@@ -22,6 +22,7 @@
 #include "ui/zaagbaker_view.h"
 #include "ui/bake_export.h"
 #include "ui/storage.h"
+#include "ui/windows_file_drag.h"
 
 namespace zaagbaker::ui {
 using namespace Steinberg;
@@ -284,10 +285,9 @@ void ZaagBakerView::start_pending_file_drag() {
       static constexpr const wchar_t* names[] = {L"C", L"Csharp", L"D", L"Dsharp", L"E", L"F", L"Fsharp", L"G", L"Gsharp", L"A", L"Asharp", L"B"};
       const auto path = dir / (std::wstring(L"ZAAGBAKER-") + names[pitch % 12] + std::to_wstring(pitch / 12 - 1) + L"-" + uuid + L".wav");
       if (write_bake_wav(path, *audio, slot)) {
-        if (PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str())) {
+        {
           IDataObject* data = nullptr;
-          PCUITEMID_CHILD items[] = {reinterpret_cast<PCUITEMID_CHILD>(item)};
-          if (SUCCEEDED(SHCreateDataObject(nullptr, 1, items, nullptr, IID_IDataObject, reinterpret_cast<void**>(&data)))) {
+          if (SUCCEEDED(make_file_drag_data(path, &data))) {
             auto* source = new FileDropSource;
             DWORD effect = DROPEFFECT_NONE;
             ReleaseCapture();
@@ -295,8 +295,7 @@ void ZaagBakerView::start_pending_file_drag() {
             source->Release();
             data->Release();
           } else editor_.set_note("Could not start sample drag.");
-          CoTaskMemFree(item);
-        } else editor_.set_note("Could not open exported sample.");
+        }
       } else editor_.set_note("Could not write baked sample.");
     } else editor_.set_note("Could not create baked sample folder.");
     OleUninitialize();

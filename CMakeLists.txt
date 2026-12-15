@@ -106,7 +106,7 @@ link_libraries(zaagbaker_wavetable_assets)
 # Generated folder and the build identifier (version.h includes it). Written first, in every configuration.
 set(ZAAGBAKER_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
-# A new random build identifier on every build (generated/build_id.h, see version.h).
+# Generate the source commit identifier on every build (generated/build_id.h, see version.h).
 set(ZAAGBAKER_BUILD_ID_HEADER "${ZAAGBAKER_GENERATED}/build_id.h")
 include_directories("${ZAAGBAKER_GENERATED}")
 add_custom_target(zaagbaker_build_id ALL
@@ -133,7 +133,7 @@ if(NOT WIN32)
   target_link_libraries(zaagbaker_render PRIVATE sdk sdk_common pluginterfaces base Threads::Threads)
   target_link_options(zaagbaker_render PRIVATE -static)
 endif()
-# Every target of this project compiles against the new build identifier, so it is written first.
+# Every target of this project compiles against the build identifier, so it is written first.
 # Call it after the targets are defined; the render-only configuration returns before the end.
 function(zaagbaker_build_id_dependencies)
   get_property(zaagbaker_targets DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY BUILDSYSTEM_TARGETS)
@@ -306,6 +306,7 @@ zaagbaker_plugin(zaagbaker-effects zaagbaker_ui_fx ZAAGBAKER_EFFECTS "ZAAGBAKER 
 
 # Unit tests and tools that do not need a window: they build on every platform.
 enable_testing()
+add_test(NAME build_id_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/build_id_test.py")
 add_executable(local_preview_test tests/local_preview_test.cpp src/ui/local_preview.cpp src/zaagbaker_synth.cpp
   src/ui/preview_audio.cpp src/ui/sample_bank.cpp src/ui/sample_library.cpp src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp
   "${VST3SDK_DIR}/public.sdk/source/main/pluginfactory.cpp"
@@ -466,6 +467,13 @@ add_test(NAME sample_wav_test COMMAND sample_wav_test)
 add_executable(bake_export_test tests/bake_export_test.cpp)
 target_include_directories(bake_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME bake_export_test COMMAND bake_export_test)
+
+if(WIN32)
+  add_executable(windows_file_drag_test tests/windows_file_drag_test.cpp)
+  target_include_directories(windows_file_drag_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(windows_file_drag_test PRIVATE shell32 ole32 uuid)
+  add_test(NAME windows_file_drag_test COMMAND windows_file_drag_test)
+endif()
 
 if(NOT WIN32 AND NOT APPLE)
   add_executable(x11_file_drag_test tests/x11_file_drag_test.cpp)
