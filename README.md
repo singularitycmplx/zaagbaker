@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/website-logo.svg" alt="ZAAGBAKER" width="280">
+  <img src="src/ui/assets/logo.png" alt="ZAAGBAKER" width="280">
 
   **Bake some tasty zaags, no ketamine required.**
 
@@ -9,7 +9,7 @@
   [![Platforms: Windows and Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-7c3aed?style=for-the-badge)](#build-from-source)
   [![Releases](https://img.shields.io/badge/releases-download-00bfa6?style=for-the-badge)](https://github.com/singularitycmplx/zaagbaker/releases)
 
-  [**Releases**](https://github.com/singularitycmplx/zaagbaker/releases) · [**Features**](#the-rack) · [**Build from source**](#build-from-source)
+  [**Releases**](https://github.com/singularitycmplx/zaagbaker/releases) · [**Features**](#the-rack) · [**Changelog**](CHANGELOG.md) · [**Build from source**](#build-from-source)
 </div>
 
 ---
@@ -28,6 +28,15 @@ ZAAGBAKER puts kick design in your hands. Shape everything the way you want. Don
 | **Explore** | Save and browse presets, preview sounds, and experiment with modulation. |
 
 The project builds **ZAAGBAKER**, a VST3 instrument.
+
+## What's new in 0.4.0
+
+- **Pitch Baker:** bake kicks across notes and drag WAVs into your workflow.
+- **Chord Resonator:** add chord-tuned resonance, with note-following and custom chords.
+- **More control:** shape modulation links, freeze envelopes on multiple keys, and play with glide and legato.
+- **Sharper EQ:** shape multi-peak bands and see each EQ's spectrum.
+
+See the [changelog](CHANGELOG.md) for more details.
 
 ## Get ZAAGBAKER
 
