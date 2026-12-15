@@ -5,6 +5,8 @@
 // Live values (envelope positions, preset index, master level) go the other way, as atomics.
 #pragma once
 
+#include <memory>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,6 +23,7 @@
 #include "rack/legacy.h"
 #include "rack/patch.h"
 #include "rack/envelope_freeze.h"
+#include "rack/pitch_bake.h"
 #include "ui/preview_player.h"
 #include "ui/spectrum.h"
 
@@ -42,7 +45,10 @@ enum class EditKind : uint8_t {
   OscGlobal,  // index = shared parameter
   IdealNote,  // value = MIDI pitch, or -1
   RecommendedBpm,  // value = tempo, or 0 when not specified
-  EnvelopeFreeze,  // uid = MIDI key (-1 disables), value = position in beats
+  EnvelopeFreeze,  // uid = MIDI key; index 0 sets/replaces, 1 removes; value = position in beats
+  PitchBake,       // uid = middle key of the baked block (-1 removes it)
+  RouteSet,        // uid = source, index = target: links.routes[0] replaces that route; value 1 removes it
+  MacroTune,       // uid = macro, index 0 sets its depth, 1 its manual position, 2 manual on/off (value 0 or 1)
   // Changes of the signal path. They are applied in order and never skipped.
   Insert,    // module, index = position (a module with this uid is replaced and moved)
   Remove,    // uid
@@ -50,7 +56,8 @@ enum class EditKind : uint8_t {
   InitRack,  // the clean signal path, and no routes but the oscillators' level links
   OscAdd,    // uid = a free slot, index = OscKind
   OscRemove, // uid = slot: the oscillator and the routes into it
-  ModAdd, ModRemove, ModMove, MacroMode, MacroCapture, OscPlayback
+  ModAdd, ModRemove, ModMove, MacroMode, MacroCapture, OscPlayback,
+  PitchEnvOn  // value 0 or 1
 };
 
 // The settings of an EditKind::Oscillator edit. The last four are a sampler's.
@@ -104,6 +111,17 @@ struct Edit {
     e.links = links;
     return e;
   }
+  // Sets one route (found by its source and target), or removes it.
+  static Edit of_route(const RouteData& route) {
+    Edit e = of(EditKind::RouteSet, route.source, route.target);
+    e.links.count = 1;
+    e.links.routes[0] = route;
+    return e;
+  }
+  static Edit remove_route(int source, int target) {
+    Edit e = of(EditKind::RouteSet, source, target, 1.0f);
+    return e;
+  }
   static Edit insert(const ModuleData& module, int at) {
     Edit e = of(EditKind::Insert, module.uid, at);
     e.module = module;
@@ -138,16 +156,35 @@ inline bool wave_uses_blend(const Oscillator& o) {
 inline void apply_edit(Patch& p, const Edit& e) {
   ModuleData* m = find_module(p.rack, e.uid);
   switch (e.kind) {
-    case EditKind::EnvelopeFreeze:
-      if ((e.uid == -1 || freeze_note_assignable(p, e.uid)) && std::isfinite(e.value) && e.value >= 0.0f) {
-        p.freeze_note = e.uid;
-        p.freeze_beat = e.value;
+    case EditKind::EnvelopeFreeze:  // uid = the key; index 0 sets its freezer at value (beats), 1 removes it
+      if (e.index == 1) {
+        if (const int i = freeze_index(p, e.uid); i >= 0) p.freezes[i] = FreezeKey{};
+        break;
+      }
+      if (std::isfinite(e.value) && e.value >= 0.0f && freeze_can_assign(p, e.uid)) {
+        int i = freeze_index(p, e.uid);
+        if (i < 0) i = freeze_free_index(p);
+        p.freezes[i] = FreezeKey{e.uid, e.value};
       }
       break;
+    case EditKind::PitchBake: {  // uid = anchor (-1 removes), index = keys below, value = keys above
+      if (e.uid == -1) {
+        p.bake_note = -1;
+        break;
+      }
+      if (!std::isfinite(e.value)) break;
+      const BakeBlock b{e.uid, e.index, static_cast<int>(std::lround(e.value))};
+      if (bake_block_problem(p, b)) break;
+      p.bake_note = b.anchor;
+      p.bake_below = b.below;
+      p.bake_above = b.above;
+      break;
+    }
     case EditKind::IdealNote:
       if (std::isfinite(e.value)) {
         const int note = static_cast<int>(std::clamp(e.value, -1.0f, 127.0f));
-        if (note < 0 || note != p.freeze_note) p.ideal_note = note;
+        if (note < 0 || (freeze_index(p, note) < 0 && !block_of(p).has(note))) p.ideal_note = note;
+        if (p.ideal_note < 0) p.bake_note = -1;  // the samples are made from it
       }
       break;
     case EditKind::RecommendedBpm:
@@ -188,6 +225,30 @@ inline void apply_edit(Patch& p, const Edit& e) {
     case EditKind::Links:
       if (e.uid >= 0 && e.uid < kModSources) write_links(p, e.uid, e.links);
       break;
+    case EditKind::MacroTune:
+      if (has_mod(p, e.uid) && p.macro[e.uid] && std::isfinite(e.value)) {
+        MacroTune& t = p.macro_tune[e.uid];
+        if (e.index == 0) t.depth = std::clamp(e.value, kMacroMinDepth, kMacroMaxDepth);
+        if (e.index == 1) t.position = std::clamp(e.value, 0.0f, 1.0f);
+        if (e.index == 2) t.manual = e.value > 0.5f;
+      }
+      break;
+    case EditKind::RouteSet: {
+      int at = -1;
+      for (int i = 0; i < std::min(p.route_count, kMaxRoutes) && at < 0; ++i)
+        if (p.routes[i].source == e.uid && p.routes[i].target == e.index) at = i;
+      if (at < 0) break;
+      if (e.value > 0.5f) {
+        for (int i = at; i + 1 < p.route_count; ++i) p.routes[i] = p.routes[i + 1];
+        p.routes[--p.route_count] = RouteData{0, 0, 0.0f};
+        break;
+      }
+      RouteData route = e.links.routes[0];
+      route.source = e.uid;
+      route.target = e.index;
+      if (sanitize_route_values(route)) p.routes[at] = route;
+      break;
+    }
     case EditKind::Oscillator: {
       if (!has_osc(p, e.uid) || !std::isfinite(e.value)) break;
       auto& o = p.osc[e.uid];
@@ -231,6 +292,9 @@ inline void apply_edit(Patch& p, const Edit& e) {
       if (e.index == 0) p.phase_sync = e.value > 0.5f;
       if (e.index == 1) p.retrigger_mode = std::clamp(static_cast<int>(e.value), 0, 2);
       break;
+    case EditKind::PitchEnvOn:
+      p.pitch.enabled = e.value > 0.5f;
+      break;
     case EditKind::OscPlayback:
       if (has_osc(p, e.uid) && std::isfinite(e.value)) {
         if (e.index == 0) p.osc[e.uid].phase_sync = e.value > 0.5f;
@@ -265,6 +329,7 @@ inline void apply_edit(Patch& p, const Edit& e) {
       p.mod_order[p.mod_count++] = e.uid;
       p.macro[e.uid] = e.index != 0;
       p.macro_mode[e.uid] = e.index != 0 ? 1 : 0;
+      p.macro_tune[e.uid] = MacroTune{};
       p.env[e.uid] = {};
       p.env[e.uid].enabled = true;
       p.env[e.uid].beats = 1;
@@ -283,6 +348,7 @@ inline void apply_edit(Patch& p, const Edit& e) {
         std::move(at + 1, p.mod_order + p.mod_count, at);
         --p.mod_count;
         p.macro[e.uid] = false;
+        p.macro_tune[e.uid] = MacroTune{};
         p.env[e.uid].enabled = false;
         sanitize_routes(p);
       } else {
@@ -396,6 +462,17 @@ inline constexpr int kParamPitchAlgorithmLegacy = 17;  // previous two-choice au
 inline constexpr int kParamPitchAlgorithm = 18;
 inline constexpr int kParamMasterGrain = 19, kParamMasterPhaseLock = 20;
 inline constexpr int kParamMasterTonality = 21, kParamMasterFormants = 22;
+inline constexpr int kParamKeyGlide = 23;  // key tracking portamento, 0..kMaxKeyGlideMs
+inline constexpr int kParamEnvelopeOverride = 24;    // 0..4 quarter-note beats
+inline constexpr int kParamEnvelopeOverrideOn = 25;  // 0 or 1
+inline constexpr int kParamEnvelopeOverrideRestart = 26;  // 0 or 1: a smooth fader crossing restarts oscillators
+// MIDI pitch bend, mapped by the host (IMidiMapping): -2..+2 semitones, 0 at the centre. It moves
+// every oscillator's pitch before the signal path and is not shown in the editor.
+inline constexpr int kParamPitchBend = 27;
+// Key tracking legato: 0 or 1. With it on, the key tracking glide only happens between notes that
+// overlap; a note from silence starts at once and the release goes straight back to the master pitch.
+inline constexpr int kParamKeyLegato = 28;
+inline constexpr double kMaxKeyGlideMs = 1000.0;
 inline constexpr int kMasterPitchSettings = 4;
 inline constexpr int kMasterSettingIds[kMasterPitchSettings] = {
     kParamMasterGrain, kParamMasterPhaseLock, kParamMasterTonality, kParamMasterFormants};
@@ -482,14 +559,25 @@ class GateTrace {
 struct LiveState {
   std::atomic<int> preset_index{0};
   StateBlob blob;
-  SampleTap output_tap;  // the synth's output (mono sum), for the EQ spectrum display
+  SampleTap output_tap;  // the synth's output (mono sum), for note detection
+  struct EqTap {
+    std::atomic<int> uid{0};
+    SampleTap left, right;
+  };
+  std::unique_ptr<EqTap[]> eq_taps = std::make_unique<EqTap[]>(kMaxModules);
   GateTrace gate_trace[4];
   std::atomic<float> master_norm{0.8f};  // the Master parameter, normalised (0.8 = 0 dB)
   std::atomic<float> master_pitch_norm{0.5f};  // the master pitch, normalised over -24..+24 st
   std::atomic<float> effective_pitch_norm{0.5f};
   std::atomic<bool> key_mapped_pitch{true};
+  std::atomic<bool> key_legato{false};
+  std::atomic<float> key_glide_norm{0.0f};  // over 0..kMaxKeyGlideMs
   std::atomic<int> pitch_algorithm{0};
   std::array<std::atomic<float>, kMasterPitchSettings> pitch_settings{40.0f, 1.0f, 0.0f, 0.0f};
+  // Envelope override: while on, every envelope's position comes from this beat (0..4).
+  std::atomic<bool> envelope_override_on{false};
+  std::atomic<float> envelope_override_beats{0.0f};
+  std::atomic<bool> envelope_override_restart{false};
   std::array<std::atomic<float>, kModSources> env_value{};  // current envelope value, 0..1
   std::array<std::atomic<float>, kModSources> env_pos{};  // position within the envelope since the note-on, 0..1
   std::atomic<int> macro_preview{-1};  // the macro whose play button is held, or -1
@@ -503,6 +591,7 @@ struct LiveState {
   std::array<std::atomic<int>, kHostBindings> host_uid{};
   // The keys the synth holds down, from any source (the host or the piano).
   std::array<std::atomic<bool>, 128> key_down{};
+  std::atomic<int> played_note{-1};  // the note the voice is playing (the last one pressed), or -1 before any
   PreviewPlayer audio_preview;  // community previews, mixed into the output
   // -2 idle, -1 armed, 0..127 captured. Shared between GUI and audio threads.
   std::atomic<int> ideal_note_capture{-2};
@@ -510,9 +599,19 @@ struct LiveState {
   std::atomic<int> freeze_setup{0};
   std::atomic<int> freeze_audition_mode{0}, freeze_rejected_note{-1};
   std::atomic<bool> freeze_preview_held{false};
+  // The wizard's duty cycle slider, in beats: where a key pressed in the wizard is set.
+  std::atomic<float> freeze_slider_beat{0.0f};
   // A coherent capture, written once per key-down by the audio thread: high 32 bits are
   // MIDI note + 1; low 32 bits are the float beat. Zero means no capture.
   std::atomic<std::uint64_t> freeze_capture{0};
+  // The pitch baker's wizard: the middle key it is trying (-1 when closed), which the synth plays
+  // as the block; and whether the samples are ready.
+  std::atomic<int> bake_preview{-1};
+  std::atomic<int> bake_preview_below{5}, bake_preview_above{5};
+  std::atomic<bool> bake_ready{false};
+  // Samples are being made again, and how far each key of the block is, 0..1.
+  std::atomic<bool> bake_busy{false};
+  std::array<std::atomic<float>, dsp::kBakeSlots> bake_progress{};
   // The host's tempo as of the last block, or 0 when it gives none. Offered as a preset's recommended tempo.
   std::atomic<float> host_bpm{0.0f};
   std::atomic<unsigned> latency_generation{0};
@@ -542,12 +641,25 @@ inline bool modulation_now(const Patch& p, const LiveState* live, float (&env)[k
   if (!live) return false;
   const bool held = live->note_held.load(std::memory_order_relaxed);
   const int preview = live->macro_preview.load(std::memory_order_relaxed);
-  if (!held && preview < 0) return false;
+  // A macro on manual moves with its position knob, with no note.
+  auto manual = [&](int i) { return p.macro[i] && p.macro_tune[i].manual && p.env[i].enabled; };
+  bool any_manual = false;
+  for (int i = 0; i < kModSources; ++i) any_manual = any_manual || manual(i);
+  if (!held && preview < 0 && !any_manual) return false;
   for (int i = 0; i < kModSources; ++i) {
-    if (!held && i != preview) env[i] = kModIdle;
+    if (!held && i != preview && !manual(i)) env[i] = kModIdle;
     else env[i] = p.env[i].enabled ? live->env_value[i].load(std::memory_order_relaxed) : 0.0f;
   }
   return true;
+}
+
+// True if a route in the patch goes into this target (linked or not playing): a knob or slider
+// that has one is tinted.
+inline bool links_to(const Patch& p, int target) {
+  if (target <= 0) return false;
+  for (int r = 0; r < p.route_count; ++r)
+    if (p.routes[r].target == target && p.routes[r].source >= 0 && p.routes[r].source < kModSources) return true;
+  return false;
 }
 
 // True if something playing now moves this target or one of the `span` - 1 after it. Fills `env`.
@@ -556,7 +668,7 @@ inline bool moving_now(const Patch& p, const LiveState* live, int target, float 
   for (int r = 0; r < p.route_count; ++r) {
     const RouteData& route = p.routes[r];
     if (route.target >= target && route.target < target + span && route.source >= 0 && route.source < kModSources &&
-        route.amount != 0.0f && p.env[route.source].enabled && env[route.source] >= 0.0f)
+        route_live(route) && p.env[route.source].enabled && env[route.source] >= 0.0f)
       return true;
   }
   return false;
@@ -579,6 +691,7 @@ struct EditorContext {
   // Reads the files the patch's samplers name, so the synth can play them. Not for the audio
   // thread.
   std::function<void(const Patch& patch)> load_samples;
+  std::function<std::shared_ptr<const dsp::BakeAudio>(const Patch&, const BakeBlock&)> bake_snapshot;
   // Render a local preset's audio sidecar without using the live synth.
   std::function<bool(const std::filesystem::path&, const Patch&, int)> render_local_preview;
   // The connection to the community service; without it the browser shows installed presets only.

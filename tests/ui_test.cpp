@@ -454,6 +454,9 @@ struct Rig {
         const int i = id - kParamMasterGrain;
         live.pitch_settings[i] = lo[i] + static_cast<float>(v) * (hi[i] - lo[i]);
       }
+      if (id == kParamEnvelopeOverrideOn) live.envelope_override_on = v >= 0.5;
+      if (id == kParamEnvelopeOverrideRestart) live.envelope_override_restart = v >= 0.5;
+      if (id == kParamEnvelopeOverride) live.envelope_override_beats = static_cast<float>(v * kEnvelopeOverrideBeats);
     };
     ctx.set_rack_latency = [this](int count) { latency_requests.push_back(count); };
     // The synth's side of a preset from the library: the same hand-over as a state load.
@@ -538,6 +541,10 @@ struct Rig {
       if (const ModuleData* m = first_of(audio.rack, b.type))
         apply(Edit::param(m->uid, b.index, host_plain(i, normalised)));
     }
+    if (id == kParamEnvelopeOverrideOn) live.envelope_override_on = normalised >= 0.5;
+    if (id == kParamEnvelopeOverrideRestart) live.envelope_override_restart = normalised >= 0.5;
+    if (id == kParamEnvelopeOverride)
+      live.envelope_override_beats = static_cast<float>(normalised * kEnvelopeOverrideBeats);
   }
   void sound(int samples) {
     float env[kModSources];
@@ -931,7 +938,7 @@ void test_layout() {
   auto expect = [&](const char* id, const Rect& r) {
     check(same(rect(id), r), std::string("design layout: ") + id + " " + at_rect(rect(id)));
   };
-  expect("scroll.mods", {12, 76, 388, 616});
+  expect("scroll.mods", {12, 76, 388, 544});
   expect("scroll.rack", {412, 86, 776, 606});
   expect("env.0", {12, 124, 378, 176});
   expect("env.3", {12, 688, 378, 176});
@@ -1657,6 +1664,7 @@ void test_module_controls() {
     for (int i = 0; i < info.params; ++i) {
       if (type == ModuleType::PitchShift && i >= 3) continue; // algorithm-specific controls are tested separately
       if (type == ModuleType::Distortion && i == 1) continue;  // the mode, above
+      if (type == ModuleType::ChordResonator && (i < 3 || i >= 7)) continue;  // the menus, switch and mask
       const ParamInfo& par = info.param[i];
       const std::string id = module_id(uid, "p" + std::to_string(i));
       const std::string what = name + " " + par.name;
@@ -1713,10 +1721,12 @@ void test_module_controls() {
     check(module_of(e.preset(), uid).enabled != was && rig.in_step(), name + " switched");
     // A bypassed module can still be set up.
     if (info.params && type != ModuleType::Shaper) {
-      const float before = module_of(e.preset(), uid).p[0];
-      rig.turn(module_id(uid, "p0"), module_of(e.preset(), uid).p[0] > info.param[0].min ? -40 : 40);
+      const int first_knob = type == ModuleType::ChordResonator ? 3 : 0;  // the chord's first three are menus
+      const float before = module_of(e.preset(), uid).p[first_knob];
+      rig.turn(module_id(uid, "p" + std::to_string(first_knob)),
+               module_of(e.preset(), uid).p[first_knob] > info.param[first_knob].min ? -40 : 40);
       check(rig.in_step(), name + " turned while bypassed");
-      check(module_of(e.preset(), uid).p[0] != before && module_of(e.preset(), uid).enabled != was,
+      check(module_of(e.preset(), uid).p[first_knob] != before && module_of(e.preset(), uid).enabled != was,
             name + " editable while bypassed");
     }
   }
@@ -1745,6 +1755,57 @@ void test_module_controls() {
   check(rig.host.size() > calls && rig.host.back().first == kParamSpaceAmount && rig.in_step(), "the new one is");
 }
 
+// The envelope override footer: its switch and fader are host parameters, so they automate.
+void test_envelope_override() {
+  Rig rig(5);
+  Editor& e = rig.e();
+  Component& bar = rig.peek("env.override");
+  check(bar.bounds().h == EnvelopeOverrideBar::kHeight, "the override bar has its height");
+  const Rect mods = rig.peek("scroll.mods").bounds();
+  check(bar.bounds().y >= mods.y + mods.h, "the envelopes retract above the bar");
+
+  check(!e.envelope_override(), "the override starts off");
+  std::size_t calls = rig.host.size();
+  rig.click_on("env.override.on");
+  check(rig.host.size() == calls + 1 && rig.host.back().first == kParamEnvelopeOverrideOn &&
+            rig.host.back().second == 1.0,
+        "the switch is a host parameter");
+  check(e.envelope_override() && rig.in_step(), "the switch turns it on");
+
+  const Rect fader = rig.peek("env.override.slider").bounds();
+  calls = rig.host.size();
+  rig.click({fader.x + fader.w / 2, fader.y + fader.h / 2});
+  check(rig.host.size() == calls + 1 && rig.host.back().first == kParamEnvelopeOverride, "the fader is a host parameter");
+  check(std::fabs(e.envelope_override_beats() - kEnvelopeOverrideBeats / 2.0) < 0.06, "the fader reaches two beats");
+
+  // Automation on the host side comes back to the editor.
+  rig.automate(kParamEnvelopeOverride, 0.75);
+  rig.wait(0.02);
+  check(std::fabs(e.envelope_override_beats() - 3.0) < 0.01, "automation moves the fader");
+  rig.automate(kParamEnvelopeOverrideOn, 0.0);
+  rig.wait(0.02);
+  check(!e.envelope_override(), "automation turns it off");
+  check(rig.in_step(), "the override never edits the patch");
+}
+
+// The restart checkbox sits under the override and is a host parameter. No card lists movement
+// outside the modulators any more.
+void test_fixed_sources() {
+  Rig rig(5);
+  Editor& e = rig.e();
+  Patch p = showroom_patch();
+  rig.state_load(p);
+  check(!rig.has("mod.beat_restart") && !rig.has("mod.pitch_env"), "no cards above the envelopes");
+  check(rig.has("env.override.restart"), "the restart checkbox is under the override");
+  const std::size_t calls = rig.host.size();
+  rig.click_on("env.override.restart");
+  check(e.envelope_override_restart() && rig.host.size() == calls + 1 &&
+            rig.host.back().first == kParamEnvelopeOverrideRestart,
+        "the checkbox is a host parameter");
+  rig.click_on("env.override.restart");
+  check(!e.envelope_override_restart(), "and off again");
+}
+
 // The two columns scroll on their own, stay within their content, and keep their places.
 void test_scrolling() {
   Rig rig(5);
@@ -1755,8 +1816,8 @@ void test_scrolling() {
   rig.wait(0.05);
   check(mods().offset() == 0 && path().offset() == 0, "both start at the top");
   // The envelopes plus the margins, less the view, rounded up to a step of 4.
-  // The envelopes and margins are 2118 px; the room is that less the view, rounded up to a step of 4.
-  const int room = static_cast<int>(std::ceil((2118.0 - mods().bounds().h) / 4.0)) * 4;
+  // The envelopes and margins are 2120 px; the room is that less the view, rounded up to a step of 4.
+  const int room = static_cast<int>(std::ceil((2120.0 - mods().bounds().h) / 4.0)) * 4;
   check(mods().max_offset() == room, "eleven envelopes to scroll: " + std::to_string(mods().max_offset()));
   check(rig.peek("oscillators").bounds().y >= path().bounds().y + ScrollView::kFade &&
             rig.peek("env.0").bounds().y >= mods().bounds().y + ScrollView::kFade,
@@ -2109,7 +2170,8 @@ const std::vector<std::pair<const char*, ModuleType>> kInsertItems = {
     {"Distortion", ModuleType::Distortion},
     {"Clipper", ModuleType::Clipper}, {"Phaser", ModuleType::Phaser},     {"Flanger", ModuleType::Flanger},
     {"Delay", ModuleType::Delay},     {"Space", ModuleType::Space},       {"Tail gate", ModuleType::Gate},
-    {"Pitch shift", ModuleType::PitchShift}};
+    {"Pitch shift", ModuleType::PitchShift},
+    {"Chord resonator", ModuleType::ChordResonator}};
 
 void test_insert() {
   Rig rig(5);
@@ -2985,6 +3047,468 @@ void test_modulation_display() {
   check(!level->modulated(&now), "no ring with the envelope off");
 }
 
+// A very narrow fan of peaks still draws every tip at its real height: the curve cannot fall
+// between samples and cut a resonance short.
+void test_eq_curve_peaks() {
+  Rig rig(5);
+  Editor& e = rig.e();
+  PointEditor& eq = rig.graph("module.1.graph");
+  for (int i = 0; i < kEqBands; ++i) {
+    BandData b = band_of(e.preset(), kMain, i);
+    b.enabled = i == 2;
+    if (i == 2) {
+      b.type = 6;
+      b.freq = 1000.0f;
+      b.gain_db = 36.0f;
+      b.q = 8.0f;  // the narrowest bell Q the fan uses
+      b.spread = 0.12f;
+      b.peaks = 7;
+      b.spread_mode = 2;
+      b.spread_dir = 2;
+    }
+    e.send(Edit::of_band(kMain, i, b));
+  }
+  rig.wait(0.1);
+  EqEditor& editor = dynamic_cast<EqEditor&>(eq);
+  const double expected = editor.axes().fy(36.0);
+  double highest = 1e9;
+  int tips = 0;
+  for (const Point& p : editor.response_curve()) {
+    highest = std::min(highest, p.y);
+    if (std::fabs(p.y - expected) < 0.05) ++tips;
+  }
+  check(std::fabs(highest - expected) < 0.05, "a narrow peak is not drawn lower than it is");
+  check(tips >= 7, "every peak has a point at its true height");
+}
+
+// MULTI PEAK: its panel shows only for the picked band, and sets the count, spread and direction.
+void test_multi_peak() {
+  Rig rig(5);
+  Editor& e = rig.e();
+  PointEditor& eq = rig.graph("module.1.graph");
+  auto band = [&] { return band_of(e.preset(), kMain, 2); };
+  rig.click(eq.position(2), MouseButton::Right);
+  check(rig.choose("MULTI PEAK") && band().type == 6, "MULTI PEAK can be chosen");
+  rig.wait(0.1);
+  check(!rig.has("module.1.multi_peak") || rig.peek("module.1.multi_peak").visible, "its panel is shown");
+  check(band().peaks == 3 && band().spread_mode == 2 && band().spread_dir == 2, "it starts at three, linear, centred");
+  rig.click(eq.position(2), MouseButton::Right);
+  rig.wait(0.3);
+  bool five = false;
+  for (const std::string& label : rig.menu_labels()) five = five || label == "FIVE PEAKS";
+  check(!five, "the old five-peak option is gone");
+  e.escape();
+  rig.wait(0.2);
+
+  auto* count = dynamic_cast<Button*>(&rig.peek("module.1.multi_peak.count.up"));
+  check(count && count->action, "the peak count has a + button");
+  const int peaks = band().peaks;
+  rig.click_on("module.1.multi_peak.count.up");
+  check(band().peaks == peaks + 1, "the + button adds a peak");
+  rig.click_on("module.1.multi_peak.count.down");
+  check(band().peaks == peaks, "the - button takes it away");
+
+  auto* mode = dynamic_cast<Button*>(&rig.peek("module.1.multi_peak.mode"));
+  check(mode && mode->label && mode->label() == "LINEAR", "the mode button names the current spread");
+  rig.click_on("module.1.multi_peak.mode");
+  check(band().spread_mode == 0 && mode->label() == "EXPONENTIAL", "the mode cycles to exponential");
+  rig.click_on("module.1.multi_peak.mode");
+  check(band().spread_mode == 1 && mode->label() == "LOGARITHMIC", "then logarithmic");
+  rig.click_on("module.1.multi_peak.mode");
+  check(band().spread_mode == 2 && mode->label() == "LINEAR", "and back to linear");
+
+  auto* direction = dynamic_cast<Button*>(&rig.peek("module.1.multi_peak.direction"));
+  check(direction && direction->label && direction->label() == "CENTERED", "the direction starts centred");
+  rig.click_on("module.1.multi_peak.direction");
+  check(band().spread_dir == 0 && direction->label() == "UP", "the direction cycles up");
+  rig.click_on("module.1.multi_peak.direction");
+  check(band().spread_dir == 1 && direction->label() == "DOWN", "then down");
+  rig.click_on("module.1.multi_peak.direction");
+  check(band().spread_dir == 2 && direction->label() == "CENTERED", "and back to centred");
+
+  // The plot follows the panel on its own: no drag or new position needed.
+  {
+    BandData loud = band();
+    loud.gain_db = 36.0f;
+    e.send(Edit::of_band(kMain, 2, loud));
+  }
+  // Five peaks: below that every spread mode places them the same way.
+  rig.click_on("module.1.multi_peak.count.up");
+  rig.click_on("module.1.multi_peak.count.up");
+  const Rect graph = eq.bounds();
+  const Rect area{graph.x + 20, graph.y + 20, graph.w - 40, graph.h * 0.5};
+  const int ax = static_cast<int>(area.x), ay = static_cast<int>(area.y);
+  const int aw = static_cast<int>(area.w), ah = static_cast<int>(area.h);
+  const auto picture = [&] {
+    const Size size = e.window();
+    auto skin = bake_skin(ThemeSpec{}, 100, size);
+    auto* surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, size.w, size.h);
+    {
+      CairoRenderer renderer(surface, 1.0);
+      e.draw(renderer, *skin);
+    }
+    const std::vector<unsigned char> px = pixels(surface);
+    const int stride = cairo_image_surface_get_stride(surface);
+    cairo_surface_destroy(surface);
+    uint64_t h = 1469598103934665603ull;
+    for (int y = ay; y < ay + ah; ++y)
+      for (int x = ax; x < ax + aw; ++x) {
+        h = (h ^ px[static_cast<std::size_t>(y) * stride + x * 4 + 0]) * 1099511628211ull;
+        h = (h ^ px[static_cast<std::size_t>(y) * stride + x * 4 + 1]) * 1099511628211ull;
+        h = (h ^ px[static_cast<std::size_t>(y) * stride + x * 4 + 2]) * 1099511628211ull;
+      }
+    return h;
+  };
+  const uint64_t linear_picture = picture();
+  rig.click_on("module.1.multi_peak.mode");
+  const uint64_t exponential_picture = picture();
+  check(exponential_picture != linear_picture, "the plot redraws for exponential spread");
+  rig.click_on("module.1.multi_peak.mode");
+  const uint64_t logarithmic_picture = picture();
+  check(logarithmic_picture != exponential_picture, "the plot redraws for logarithmic spread");
+  rig.click_on("module.1.multi_peak.mode");
+  rig.click_on("module.1.multi_peak.direction");
+  const uint64_t up_picture = picture();
+  check(up_picture != linear_picture, "the plot redraws when the direction changes");
+  rig.click_on("module.1.multi_peak.direction");
+  const uint64_t down_picture = picture();
+  check(down_picture != up_picture, "the plot redraws for the other direction");
+  rig.click_on("module.1.multi_peak.direction");
+  rig.click_on("module.1.multi_peak.count.up");
+  const uint64_t more_picture = picture();
+  check(more_picture != linear_picture, "the plot redraws when the peak count changes");
+  rig.click_on("module.1.multi_peak.count.down");
+  {
+    BandData back = band();
+    back.peaks = 3;
+    e.send(Edit::of_band(kMain, 2, back));
+  }
+
+  rig.click(eq.position(3));
+  rig.wait(0.1);
+  check(!rig.peek("module.1.multi_peak").visible, "another band hides the panel");
+  rig.click(eq.position(2));
+  rig.wait(0.1);
+  check(rig.peek("module.1.multi_peak").visible, "picking the multi peak band shows it again");
+  check(rig.in_step(), "the settings reach the synth");
+}
+
+// The link inspector: right click on a knob something moves, edit its range, and the ways out.
+void test_link_inspector() {
+  Rig rig(0);
+  Editor& e = rig.e();
+  constexpr int kSource = kOscEnvs + 2;
+  Patch k = factory_patch(0);
+  k.env[kSource].enabled = true;
+  EnvLinks links;
+  const int target = target_key(kFlangerUid, 0);
+  links.routes[links.count++] = make_route(kSource, target, LinkMode::Up, 0.2f);
+  write_links(k, kSource, links);
+  rig.state_load(k);
+  auto route = [&] { return read_links(e.preset(), kSource).routes[0]; };
+  auto centre_of = [&](const char* id) {
+    const Rect r = rig.reveal(id).bounds();
+    return Point{r.x + r.w / 2, r.y + r.h / 2};
+  };
+  const Point linked = centre_of("module.4.p0"), plain = centre_of("module.4.p1");
+
+  // A knob nothing moves has no inspector.
+  rig.click(plain, MouseButton::Right);
+  check(!e.inspector(), "a right click on a plain knob opens nothing");
+
+  rig.click(linked, MouseButton::Right);
+  LinkInspector* in = e.inspector();
+  check(in && in->lane_count() == 1 && in->macro() == -1, "a right click on a linked knob opens its inspector");
+  if (!in) return;
+  rig.wait(0.3);
+  check(in->bounds().x >= 0 && in->bounds().x + in->bounds().w <= 1200 && in->progress() == 1.0, "it opens in the window");
+  check(route().amount == 0.2f && route().lo == 0.0f, "opening changes nothing");
+  check(e.wants_escape(), "Esc is wanted");
+  // Live-only frames must repaint the entire inspector, even where other moving widgets cross it.
+  const auto skin = bake_skin(ThemeSpec{}, 125);
+  auto* kept = cairo_image_surface_create(CAIRO_FORMAT_RGB24, kWidth * 5 / 4, kHeight * 5 / 4);
+  auto* fresh = cairo_image_surface_create(CAIRO_FORMAT_RGB24, kWidth * 5 / 4, kHeight * 5 / 4);
+  {
+    CairoRenderer partial(kept, 1.25), full(fresh, 1.25);
+    e.draw(partial, *skin);
+    const auto static_frame = e.signature(), idle_frame = e.live_signature();
+    rig.wait(0.15);
+    check(e.live_signature() == idle_frame, "an idle inspector does not request scope frames");
+    for (float value : {0.1f, 0.9f}) {
+      rig.live.note_held = true;
+      rig.live.env_value[kSource] = value;
+      rig.wait(0.05);
+      check(e.signature() == static_frame && e.live_signature() != idle_frame, "inspector motion requests a live repaint");
+      e.draw(partial, *skin, true);
+      e.draw(full, *skin);
+      check(pixels(kept) == pixels(fresh), "a partial repaint matches a full frame with the inspector open");
+    }
+  }
+  cairo_surface_destroy(kept);
+  cairo_surface_destroy(fresh);
+  // Dragging the maximum end of the track.
+  const Rect track = in->zone_rect(0, LinkInspector::Zone::Track);
+  rig.now += 1.0;
+  const float amount = route().amount;
+  const double start_x = in->track_end_x(0, false);
+  const Point end{in->track_end_x(0, true), track.y + track.h / 2};
+  rig.down(end);
+  check(route().amount == amount, "grabbing the visible handle doesn't change its value");
+  rig.drag({end.x - 24, end.y});
+  check(std::abs(in->track_end_x(0, true) - (end.x - 24)) < 0.01, "the held end follows the pointer");
+  check(std::abs(in->track_end_x(0, false) - start_x) < 0.01, "the other end stays in place");
+  rig.up({end.x - 24, end.y});
+  check(std::abs(in->track_end_x(0, true) - (end.x - 24)) < 0.01, "the end doesn't jump on release");
+  check(route().amount != amount, "dragging the track changes the range");
+  check(route().source == kSource && route().target == target, "it is still the same route");
+  check(read_links(e.preset(), kSource).count == 1, "still one link");
+  check(e.inspector() == in, "the inspector stays open while it is used");
+
+  // Typed values: MAX in the setting's own units (the flanger's rate is in %).
+  const Rect box = in->zone_rect(0, LinkInspector::Zone::MaxBox);
+  const Point at{box.x + box.w / 2, box.y + box.h / 2};
+  rig.double_click(at);
+  check(in->editing() && e.wants_text(), "a double click on a box starts typing");
+  for (const char c : std::string("10")) {
+    KeyEvent key;
+    key.key = Key::Char;
+    key.ch = static_cast<char32_t>(c);
+    check(e.key(key), "the digits go to the box");
+  }
+  KeyEvent enter;
+  enter.key = Key::Enter;
+  e.key(enter);
+  check(!in->editing(), "Enter ends it");
+  const double want = 10.0 / destination_of(e.preset(), target).info->mod_scale;
+  check(std::fabs(route_max(route()) - want) < 1e-4, "the typed maximum is the route's maximum");
+
+  // Esc while typing only drops the text.
+  rig.double_click(at);
+  KeyEvent nine;
+  nine.key = Key::Char;
+  nine.ch = '9';
+  e.key(nine);
+  check(e.escape() && e.inspector() && !in->editing(), "Esc first drops what is being typed");
+
+  // The curve.
+  const Rect curve = in->zone_rect(0, LinkInspector::Zone::Curve);
+  rig.now += 1.0;
+  rig.down({curve.x + curve.w - 8, curve.y + 16});
+  rig.up({curve.x + curve.w - 8, curve.y + 16});
+  check(route().curve > 0.5f, "the curve slider bends the route");
+
+  // Wheel over a box nudges it.
+  const float before_max = route_max(route());
+  rig.wheel_apart(at, 2);
+  check(route_max(route()) > before_max, "the wheel nudges a value");
+
+  // SWAP turns the route round.
+  const Rect swap = in->zone_rect(0, LinkInspector::Zone::Invert);
+  const float lo = route_min(route()), hi = route_max(route());
+  rig.click({swap.x + 4, swap.y + 4});
+  check(std::fabs(route_min(route()) - hi) < 1e-5 && std::fabs(route_max(route()) - lo) < 1e-5, "SWAP swaps the ends");
+
+  // Closing: the X, Esc, a click outside.
+  const Rect close = in->zone_rect(0, LinkInspector::Zone::Close);
+  rig.click({close.x + 4, close.y + 4});
+  rig.wait(0.1);
+  check(!e.inspector(), "the X closes it");
+  rig.click(linked, MouseButton::Right);
+  check(e.inspector() != nullptr, "it opens again");
+  check(e.escape() && !e.inspector(), "Esc closes it");
+  rig.click(linked, MouseButton::Right);
+  const Patch inside = e.preset();
+  rig.click({1190, 790});
+  check(!e.inspector() && write_patch(e.preset()) == write_patch(inside), "a click outside closes it and does nothing else");
+  rig.click(linked, MouseButton::Right);
+  rig.click({1190, 790}, MouseButton::Right);
+  check(!e.inspector(), "a right click outside closes it too");
+
+  // The pin keeps it open through clicks elsewhere.
+  rig.click(linked, MouseButton::Right);
+  in = e.inspector();
+  if (!in) return;
+  const Rect pin = in->zone_rect(0, LinkInspector::Zone::Pin);
+  rig.click({pin.x + 4, pin.y + 4});
+  check(in->pinned(), "the pin holds the inspector open");
+  rig.click({1190, 790});
+  check(e.inspector() == in && in->pinned(), "a click outside leaves a pinned inspector open");
+  rig.click({pin.x + 4, pin.y + 4});
+  check(!in->pinned(), "the pin toggles off");
+  rig.click({1190, 790});
+  check(!e.inspector(), "an unpinned inspector closes on a click outside");
+  // Its X still closes it while pinned, as does Esc.
+  rig.click(linked, MouseButton::Right);
+  in = e.inspector();
+  if (!in) return;
+  const Rect pin_second = in->zone_rect(0, LinkInspector::Zone::Pin);
+  rig.click({pin_second.x + 4, pin_second.y + 4});
+  check(in->pinned(), "pinned again");
+  const Rect pinned_close = in->zone_rect(0, LinkInspector::Zone::Close);
+  rig.click({pinned_close.x + 4, pinned_close.y + 4});
+  check(!e.inspector(), "the X closes a pinned inspector");
+  rig.click(linked, MouseButton::Right);
+  in = e.inspector();
+  if (!in) return;
+  const Rect pin_again = in->zone_rect(0, LinkInspector::Zone::Pin);
+  rig.click({pin_again.x + 4, pin_again.y + 4});
+  check(in->pinned() && e.escape() && !e.inspector(), "Esc closes a pinned inspector");
+
+  // DEL takes the link away and closes the empty inspector.
+  rig.click(linked, MouseButton::Right);
+  in = e.inspector();
+  if (!in) return;
+  const Rect del = in->zone_rect(0, LinkInspector::Zone::Remove);
+  rig.click({del.x + 4, del.y + 4});
+  rig.wait(0.1);
+  check(read_links(e.preset(), kSource).count == 0 && !e.inspector(), "DEL removes the link and closes");
+  check(rig.in_step(), "the edits were heard");
+}
+
+// Pinned inspectors can live side by side, are carried by their headers, and only their X
+// (or Esc) takes them down.
+void test_multiple_link_inspectors() {
+  Rig rig(0);
+  Editor& e = rig.e();
+  constexpr int kSource = kOscEnvs + 2;
+  Patch p = factory_patch(0);
+  p.env[kSource].enabled = true;
+  EnvLinks links;
+  links.routes[links.count++] = make_route(kSource, target_key(kFlangerUid, 0), LinkMode::Up, 0.2f);
+  links.routes[links.count++] = make_route(kSource, target_key(kFlangerUid, 1), LinkMode::Up, 0.3f);
+  write_links(p, kSource, links);
+  rig.state_load(p);
+  auto centre_of = [&](const char* id) {
+    const Rect r = rig.reveal(id).bounds();
+    return Point{r.x + r.w / 2, r.y + r.h / 2};
+  };
+  const Point first = centre_of("module.4.p0"), second = centre_of("module.4.p1");
+
+  rig.click(first, MouseButton::Right);
+  LinkInspector* a = e.inspector();
+  check(a && a->lane_count() == 1, "the first inspector opens");
+  if (!a) return;
+  const Rect pin = a->zone_rect(0, LinkInspector::Zone::Pin);
+  rig.click({pin.x + 4, pin.y + 4});
+  check(a->pinned(), "the first inspector is pinned");
+
+  // Its header carries it.
+  const Rect before = a->bounds();
+  const Rect header = a->zone_rect(0, LinkInspector::Zone::Header);
+  rig.down({header.x + 40, header.y + header.h / 2});
+  rig.drag({70, 110});
+  rig.up({70, 110});
+  check(std::fabs(a->bounds().x - 30) < 0.01 && std::fabs(a->bounds().y - 93) < 0.01,
+        "the header drags the inspector");
+
+  // A second inspector opens beside the pinned one.
+  rig.click(second, MouseButton::Right);
+  LinkInspector* b = e.inspector();
+  check(b && b != a && b->lane_count() == 1, "a second inspector opens while the first stays");
+  check(!b->pinned(), "the new one starts unpinned");
+  rig.click({1190, 790});
+  check(e.inspector() == a && a->pinned(), "a click away takes only the unpinned inspector");
+
+  // The X closes the pinned one and leaves the other.
+  rig.click(second, MouseButton::Right);
+  b = e.inspector();
+  if (!b || b == a) return;
+  const Rect closed = a->zone_rect(0, LinkInspector::Zone::Close);
+  rig.click({closed.x + 4, closed.y + 4});
+  rig.wait(0.1);
+  check(e.inspector() == b, "the X closes one inspector and keeps the other");
+  rig.click({1190, 790});
+  check(!e.inspector(), "the remaining one closes on a click away");
+  check(rig.in_step(), "the two links were heard");
+}
+
+// An EQ band something moves offers its link inspector in the point menu.
+void test_eq_link_inspector() {
+  Rig rig(0);
+  Editor& e = rig.e();
+  const auto offers_link = [&] {
+    for (const std::string& label : rig.menu_labels())
+      if (label == "Edit Modulation Link") return true;
+    return false;
+  };
+  Patch p = factory_patch(0);
+  p.route_count = 0;  // start with no links at all
+  int band = -1;
+  for (int b = 0; b < kEqBands && band < 0; ++b)
+    if (module_of(p, kMain).eq.band[b].enabled && band_target(module_of(p, kMain), b) > 0) band = b;
+  check(band >= 0, "the test EQ has a modulatable band");
+  rig.state_load(p);
+  rig.click(rig.graph("module.1.graph").position(band), MouseButton::Right);
+  rig.wait(0.3);
+  check(!offers_link(), "an unlinked band does not offer a modulation link");
+  e.escape();
+  rig.wait(0.2);
+
+  constexpr int kSource = kOscEnvs + 2;
+  p.env[kSource].enabled = true;
+  const int target = band_target(module_of(p, kMain), band);
+  check(target > 0, "the test band can be modulated");
+  EnvLinks links;
+  links.routes[links.count++] = make_route(kSource, target, LinkMode::Up, 0.2f);
+  write_links(p, kSource, links);
+  rig.state_load(p);
+  rig.click(rig.graph("module.1.graph").position(band), MouseButton::Right);
+  rig.wait(0.3);
+  check(offers_link(), "a linked band offers its modulation link");
+  check(rig.choose("Edit Modulation Link"), "the modulation link item is chosen");
+  const LinkInspector* in = e.inspector();
+  check(in && in->macro() == -1 && in->lane_count() == 1, "it opens the band's link inspector");
+  check(read_links(e.preset(), kSource).count == 1 && read_links(e.preset(), kSource).routes[0].target == target,
+        "opening the inspector leaves the link alone");
+  check(rig.in_step(), "the link was heard");
+  check(e.escape() && !e.inspector(), "Esc closes it");
+}
+
+// A macro's inspector: depth, manual position, and everything it moves.
+void test_macro_inspector() {
+  Rig rig(0);
+  Editor& e = rig.e();
+  const int macro = free_mod_slot(e.preset());
+  e.send(Edit::of(EditKind::ModAdd, macro, 1));
+  Edit capture = Edit::of(EditKind::MacroCapture, macro);
+  for (int i = 0; i < 4; ++i) capture.macro_routes[capture.macro_count++] = {macro, target_key(kFlangerUid, i), 0.1f * (i + 1), 0};
+  e.send(capture);
+  rig.wait(0.2);
+  check(e.preset().route_count > 0, "a macro with four targets");
+
+  rig.click_on("env." + std::to_string(macro) + ".tune");
+  LinkInspector* in = e.inspector();
+  check(in && in->macro() == macro && in->lane_count() >= 1 && in->lane_count() <= 3,
+        "TUNE opens the macro's inspector with its links");
+  if (!in) return;
+  rig.wait(0.2);
+  const Rect depth = in->zone_rect(0, LinkInspector::Zone::Depth);
+  rig.now += 1.0;
+  rig.down({depth.x + depth.w - 60, depth.y + 11});
+  rig.up({depth.x + depth.w - 60, depth.y + 11});
+  check(e.preset().macro_tune[macro].depth > 1.5f, "the depth slider sets the depth");
+  rig.double_click({depth.x + 90, depth.y + 11});
+  check(e.preset().macro_tune[macro].depth == 1.0f, "a double click puts it back to 100%");
+  const double end_x = in->track_end_x(0, true);
+  e.send(Edit::of(EditKind::MacroTune, macro, 0, -0.5f));
+  rig.wait(0.05);
+  check(in->track_end_x(0, true) == end_x, "negative macro depth doesn't move or swap the editable handles");
+  const Rect position = in->zone_rect(0, LinkInspector::Zone::Position);
+  rig.now += 1.0;
+  rig.down({position.x + position.w - 40, position.y + 11});
+  rig.up({position.x + position.w - 40, position.y + 11});
+  check(e.preset().macro_tune[macro].manual && e.preset().macro_tune[macro].position > 0.9f,
+        "moving the position holds the macro by hand");
+  const Rect manual = in->zone_rect(0, LinkInspector::Zone::Manual);
+  rig.click({manual.x + 8, manual.y + 8});
+  check(!e.preset().macro_tune[macro].manual, "AUTO hands it back to the notes");
+  rig.wheel_apart({in->bounds().x + 30, in->bounds().y + 60 + 112}, -1);
+  rig.wheel_apart({in->bounds().x + in->bounds().w - 20, in->bounds().y + in->bounds().h - 30}, -1);
+  check(in->lane_count() >= 1, "the list scrolls");
+  e.escape();
+  check(!e.inspector(), "Esc closes it");
+}
+
 // Modulation link mode: choosing a destination, setting it, and the ways out.
 void test_linking() {
   Rig rig(5);  // Walrus on Espresso: ENV 3 has no links
@@ -3206,6 +3730,7 @@ void test_linking() {
       for (int i = 0; i < module_info(m.type).params; ++i) {
         if (m.type == ModuleType::PitchShift && i >= 3) continue;
         if (m.type == ModuleType::Distortion && i == 1) continue;  // a menu, not a knob
+        if (m.type == ModuleType::ChordResonator && (i < 3 || i >= 7)) continue;  // menus, a switch and the mask
         const std::string id = module_id(uid, "p" + std::to_string(i));
         const bool can = module_info(m.type).param[i].mod_scale != 0.0;
         all.e().toggle_linking(1);
@@ -3616,6 +4141,42 @@ void test_level_linking() {
   rig.wait(0.2);
   rig.click_on("popover.remove");
   check(find_link(read_links(e.preset(), 1), target) < 0 && rig.in_step(), "the factory level link is removable");
+
+  rig.click(rig.centre("osc1.level"), MouseButton::Right);
+  LinkInspector* inspector = e.inspector();
+  check(inspector && inspector->lane_count() == 1, "right-click opens the level range inspector");
+  if (!inspector) return;
+  const Rect track = inspector->zone_rect(0, LinkInspector::Zone::Track);
+  const double y = track.y + track.h / 2;
+  auto drag_end = [&](bool end, double by) {
+    const double x = inspector->track_end_x(0, end);
+    rig.now += 1.0;
+    rig.down({x, y});
+    rig.drag({x + by, y});
+    rig.up({x + by, y});
+  };
+  drag_end(false, -38);
+  drag_end(true, 38);
+  const RouteData route = read_links(e.preset(), kEnv).routes[0];
+  check(route.level_range && std::abs(level_endpoint(route, false) - 0.8) < 0.01 &&
+        std::abs(level_endpoint(route, true) - 0.2) < 0.01, "both level handles can leave the legacy edge independently");
+  // The combined section: the knob, the delta from every link, and the result.
+  const auto idle = inspector->combined();
+  check(idle.shown && idle.level && !idle.active, "the combined result is shown, idle");
+  rig.live.note_held = true;
+  rig.live.env_value[kEnv] = 0.5f;
+  const auto hot = inspector->combined();
+  const double base = e.preset().osc[1].level;
+  check(hot.shown && hot.active && std::fabs(hot.base_pct - base) < 1e-6, "the input is the knob's level");
+  check(std::fabs(hot.result_pct - base * 0.5) < 1e-6, "the result multiplies every level link");
+  check(std::fabs(hot.delta_pct - (hot.result_pct - hot.base_pct)) < 1e-6, "the delta is result minus input");
+  check(!hot.input_native.empty() && !hot.result_native.empty() && hot.delta_native[0] == '-',
+        "level values read as percentages");
+  rig.live.note_held = false;
+  const auto bytes = write_patch(e.preset());
+  Patch loaded = factory_patch(5);
+  check(read_patch(loaded, bytes.data(), bytes.size()) && read_links(loaded, kEnv).routes[0] == route && rig.in_step(),
+        "the explicit level range survives a state round trip and reaches the synth");
 }
 
 // Modules side by side in a wide lane, and the divider between the columns.
@@ -3974,6 +4535,13 @@ void test_piano() {
   rig.up({x_c4 + ww, y});
   auto released = drained();
   check(released.size() == 1 && released[0].pitch == 62 && !released[0].on, "release ends the note");
+  const uint64_t before_ctrl = rig.e().live_signature();
+  rig.e().press(x_c4, y, MouseButton::Left, false, true, rig.now);
+  check(drained().empty(), "control-click never plays a note");
+  check(rig.e().live_signature() != before_ctrl, "control-click shows a drag hint");
+  rig.e().drag(x_c4 + ww, y, false, true);
+  rig.e().release(x_c4 + ww, y, MouseButton::Left);
+  check(drained().empty(), "control-drag on an unbaked key never plays a note");
   rig.click({piano->bounds().x + piano->bounds().w + 40, y});
   check(drained().empty(), "nothing plays off the keys");
   // A black key sits on top of the white ones: C#2 is on the line between C2 and D2.
@@ -4945,10 +5513,14 @@ int main(int argc, char** argv) {
   run("point_hover", test_point_hover);
   run("eq_editing", test_eq_editing);
   run("eq_selection", test_eq_selection);
+  run("eq_curve_peaks", test_eq_curve_peaks);
+  run("multi_peak", test_multi_peak);
   run("ideal_note", test_ideal_note_capture);
   run("envelope_editing", test_envelope_editing);
   run("shaper_editing", test_shaper_editing);
   run("controls", test_controls);
+  run("envelope_override", test_envelope_override);
+  run("fixed_sources", test_fixed_sources);
   run("module_controls", test_module_controls);
   run("scrolling", test_scrolling);
   run("out_of_sight", test_out_of_sight);
@@ -4962,6 +5534,10 @@ int main(int argc, char** argv) {
   run("chain_follows_edits", test_chain_follows_edits);
   run("modulation_display", test_modulation_display);
   run("linking", test_linking);
+  run("link inspector", test_link_inspector);
+  run("multiple link inspectors", test_multiple_link_inspectors);
+  run("eq link inspector", test_eq_link_inspector);
+  run("macro inspector", test_macro_inspector);
   run("level_linking", test_level_linking);
   run("oscillator_controls", test_oscillator_controls);
   run("macro_envelope", test_macro_envelope);

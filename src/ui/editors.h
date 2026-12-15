@@ -38,6 +38,8 @@ class EqEditor : public PointEditor {
   };
   // Empty unless a note is held, the EQ is on and an envelope moves one of its bands.
   std::vector<Ghost> ghosts() const;
+  // The response as the plot draws it, with a point on every peak tip.
+  std::vector<Point> response_curve() const { return curve_points(module().eq.band, kEqBands); }
 
   int slots() const override { return kEqBands; }
   bool present(int i) const override { return band(i).enabled; }
@@ -46,6 +48,9 @@ class EqEditor : public PointEditor {
   int add_at(double x, double y) override;
   bool removable(int) const override { return true; }
   void remove(int i) override;
+  // The band last picked, when it is a MULTI PEAK: its settings panel is shown.
+  int multi_peak_band() const;
+  bool press(const MouseEvent& e) override;
   std::vector<MenuItem> type_items(int i) override;
   bool adjust(int i, double steps, bool secondary, bool fine) override;
   Readout describe(int i) const override;
@@ -72,8 +77,11 @@ class EqEditor : public PointEditor {
   void paint_spectrum(const Painter& p) const;
   std::vector<Point> curve_points(const BandData* bands, int count) const;
   Point point_of(const BandData& band) const;
-  void add_response(const BandData& band, std::vector<double>& db) const;
-  std::vector<Point> to_points(const std::vector<double>& db) const;
+  // Frequencies for the drawn curve: a dense log grid plus every peak's centre, so a narrow
+  // resonance cannot fall between two samples.
+  std::vector<double> sample_frequencies() const;
+  void add_response(const BandData& band, const std::vector<double>& freqs, std::vector<double>& db) const;
+  std::vector<Point> to_points(const std::vector<double>& freqs, const std::vector<double>& db) const;
   // The whole response as modulation has it. `rest` keeps the part that holds still.
   struct Still {
     std::vector<double> db;
@@ -90,6 +98,7 @@ class EqEditor : public PointEditor {
   std::vector<Start> group_start_;
 
   int uid_;
+  int focus_ = -1;  // the band the pointer last picked
 };
 
 // Per-envelope rhythmic ruler settings. Grid values are note lengths in quarter-note beats;

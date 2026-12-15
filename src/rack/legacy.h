@@ -47,7 +47,7 @@ inline constexpr int kModTargetCount = 388;  // the size of the saved modulation
 
 // ---- State formats ----
 
-inline constexpr int kStateVersion = 4;
+inline constexpr int kStateVersion = 6;
 
 // Calls f on every saved field (bool&, int& or float&), in file order.
 template <typename F>
@@ -65,6 +65,17 @@ void visit_state(PresetData& p, F&& f, int version = kStateVersion) {
       f(d.spread);
       f(d.comb_fb);
       f(d.comb_mix);
+      if (version >= 6) {
+        f(d.peaks);
+        f(d.spread_mode);
+        f(d.spread_dir);
+        d.extra_peaks = 0.0f;  // the old switch is gone in this format
+      } else if (version >= 5) {
+        // The old five-peak switch: on means five, off the original three.
+        float extra = d.peaks == 5 ? 1.0f : 0.0f;
+        f(extra);
+        d.peaks = extra > 0.5f ? 5 : 3;
+      }
     }
     f(bank_on(p, bank));
   }
@@ -170,6 +181,11 @@ inline void sanitize(PresetData& p, const PresetData& factory) {
 // Applies saved bytes to a factory preset. False (and no change) if the length is wrong.
 // Values are brought into range.
 inline bool read_state(PresetData& preset, const uint8_t* data, std::size_t size, int version = kStateVersion) {
+  // States saved before the MULTI PEAK fields (version 5) carry only the old five-peak switch;
+  // they are read with that layout.
+  if (version == kStateVersion && size != write_state(preset, version).size() &&
+      size == write_state(preset, kStateVersion - 1).size())
+    version = kStateVersion - 1;
   if (size != write_state(preset, version).size()) return false;
   PresetData next = preset;
   std::size_t at = 0;

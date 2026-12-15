@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "rack/patch.h"
+#include "rack/pitch_bake.h"
 
 namespace zaagbaker::ui {
 
@@ -246,8 +247,14 @@ inline void read_body_v5(Patch& p, Reader& in) {
 template <typename P, typename F>
 void visit_patch(P& p, F&& f) {
   io::visit_body(p, f);
-  f(p.ideal_note); f(p.freeze_note); f(p.freeze_beat);
+  f(p.ideal_note);
+  for (auto& k : p.freezes) { f(k.note); f(k.beat); }
+  f(p.bake_note); f(p.bake_below); f(p.bake_above);
   if (p.mod_count >= 0) io::visit_modulators(p, f);
+  for (int i = 0; i < std::clamp(p.route_count, 0, kMaxRoutes); ++i) {
+    f(p.routes[i].lo); f(p.routes[i].curve); f(p.routes[i].level_range);
+  }
+  for (auto& t : p.macro_tune) { f(t.depth); f(t.position); f(t.manual); }
   f(p.osc_count);
   for (int i = 0; i < std::clamp(p.osc_count, 0, kMaxOscs); ++i) {
     const int slot = p.osc_order[i];
@@ -307,15 +314,40 @@ inline std::vector<uint8_t> write_patch(const Patch& p) {
   for (const auto& pt : p.pitch.pts) { put(pt.x); put(pt.y); put(pt.curve); put(pt.type); }
   put(0x4f534331);  // per-oscillator phase and retrigger settings
   for (const auto& osc : p.osc) { put(osc.phase_sync); put(osc.retrigger_mode); }
-  if (p.freeze_note >= 0 && p.freeze_note <= 127 && std::isfinite(p.freeze_beat) && p.freeze_beat >= 0) {
+  for (const FreezeKey& k : p.freezes) {  // one entry per freezer
+    if (k.note < 0 || k.note > 127 || !std::isfinite(k.beat) || k.beat < 0) continue;
     put(0x46525a31);  // envelope freezer
-    put(p.freeze_note);
-    put(p.freeze_beat);
+    put(k.note);
+    put(k.beat);
+  }
+  if (p.bake_note >= 0 && p.bake_note <= 127) {
+    put(0x424b4532);  // "BKE2": pitch baker keys
+    put(p.bake_note);
+    put(p.bake_below);
+    put(p.bake_above);
+  }
+  for (int i = 0; i < kModSources; ++i) {  // a macro's depth and manual position, where they are not the default
+    const MacroTune& t = p.macro_tune[i];
+    if (!p.macro[i] || (t.depth == 1.0f && !t.manual && t.position == 0.0f)) continue;
+    put(0x4d544e31);  // "MTN1"
+    put(i);
+    put(t.depth);
+    put(t.position);
+    put(t.manual);
+  }
+  // A route's floor and curve, for the routes that have one: the others are the same bytes as before.
+  for (int i = 0; i < std::clamp(p.route_count, 0, kMaxRoutes); ++i) {
+    const RouteData& r = p.routes[i];
+    if (r.lo == 0.0f && r.curve == 0.0f && !r.level_range) continue;
+    put(r.level_range ? 0x52545832 : 0x52545831);  // RTX2: explicit oscillator level factors
+    put(i);
+    put(r.lo);
+    put(r.curve);
   }
   return out;
 }
 
-inline constexpr int kPatchVersion = 11;
+inline constexpr int kPatchVersion = 12;
 
 // Applies saved bytes to a factory patch. False (and no change) if they are cut off or do not
 // make sense. Values are brought into range, so a damaged file cannot upset the engine.
@@ -429,15 +461,65 @@ inline bool read_patch(Patch& patch, const uint8_t* data, std::size_t size, int 
       osc.retrigger_mode = next->retrigger_mode;
     }
   }
-  next->freeze_note = -1;
-  next->freeze_beat = 0.0f;
-  if (version >= 11 && in.at < size) {
+  for (auto& r : next->routes) { r.lo = r.curve = 0.0f; r.level_range = false; }
+  for (auto& t : next->macro_tune) t = MacroTune{};
+  for (auto& k : next->freezes) k = FreezeKey{};
+  next->bake_note = -1;
+  next->bake_below = next->bake_above = kBakeDefaultReach;
+  // The saved freezer record(s), each led by its tag.
+  while (version >= 11 && in.at < size && !in.short_read) {
     int tag = 0;
     in.get(tag);
-    in.get(next->freeze_note);
-    in.get(next->freeze_beat);
-    if (in.short_read || tag != 0x46525a31 || next->freeze_note < 0 || next->freeze_note > 127 ||
-        !std::isfinite(next->freeze_beat) || next->freeze_beat < 0.0f) return false;
+    if (tag == 0x46525a31) {
+      FreezeKey k;
+      in.get(k.note);
+      in.get(k.beat);
+      if (in.short_read || k.note < 0 || k.note > 127 || !std::isfinite(k.beat) || k.beat < 0.0f) return false;
+      const int slot = freeze_free_index(*next);
+      if (slot < 0 || freeze_index(*next, k.note) >= 0) return false;
+      next->freezes[slot] = k;
+    } else if ((tag == 0x424b4531 || tag == 0x424b4532) && next->bake_note < 0) {
+      int note = -1, below = kBakeDefaultReach, above = kBakeDefaultReach;  // BKE1 had no reach
+      in.get(note);
+      if (tag == 0x424b4532) {
+        in.get(below);
+        in.get(above);
+      }
+      if (in.short_read || note < 0 || note > 127 || below < 0 || below > kBakeMaxReach || above < 0 ||
+          above > kBakeMaxReach) return false;
+      next->bake_note = note;
+      next->bake_below = below;
+      next->bake_above = above;
+    } else if (tag == 0x4d544e31) {
+      int slot = -1;
+      MacroTune t;
+      in.get(slot);
+      in.get(t.depth);
+      in.get(t.position);
+      in.get(t.manual);
+      if (in.short_read || slot < 0 || slot >= kModSources || !std::isfinite(t.depth) || !std::isfinite(t.position))
+        return false;
+      t.depth = std::clamp(t.depth, kMacroMinDepth, kMacroMaxDepth);
+      t.position = std::clamp(t.position, 0.0f, 1.0f);
+      next->macro_tune[slot] = t;
+    } else if (tag == 0x52545831 || tag == 0x52545832) {
+      int at = -1;
+      float lo = 0.0f, curve = 0.0f;
+      in.get(at);
+      in.get(lo);
+      in.get(curve);
+      if (in.short_read || at < 0 || at >= next->route_count || !std::isfinite(lo) || !std::isfinite(curve)) return false;
+      next->routes[at].lo = lo;
+      next->routes[at].level_range = tag == 0x52545832;
+      next->routes[at].curve = curve;
+    } else {
+      return false;
+    }
+  }
+  // Keys the preset cannot bake from are dropped, not the preset.
+  if (next->bake_note >= 0 && bake_block_problem(*next, block_of(*next))) {
+    next->bake_note = -1;
+    next->bake_below = next->bake_above = kBakeDefaultReach;
   }
   if (in.short_read || in.at != size) return false;
   for (int id = 0; id < kModSources; ++id) {

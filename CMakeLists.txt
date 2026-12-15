@@ -216,11 +216,21 @@ add_custom_command(
   VERBATIM
 )
 
+# The PNG assets (the wordmark) are embedded as bytes and decoded by cairo at runtime.
+file(GLOB ZAAGBAKER_PNG_ASSETS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/assets/*.png")
+add_custom_command(
+  OUTPUT "${ZAAGBAKER_GENERATED}/png_assets_generated.h"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_png.py"
+    "${ZAAGBAKER_GENERATED}/png_assets_generated.h" "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/assets"
+  DEPENDS ${ZAAGBAKER_PNG_ASSETS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_png.py"
+  VERBATIM
+)
+
 set(ZAAGBAKER_UI_SOURCES
   src/ui/theme.cpp src/ui/theme_editor.cpp src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/image.cpp src/ui/assets.cpp
   src/ui/renderer_cairo.cpp src/ui/skin_bake.cpp src/ui/skin_cache.cpp
   src/ui/component.cpp src/ui/widgets.cpp src/ui/popup_menu.cpp src/ui/point_editor.cpp src/ui/editors.cpp
-  src/ui/panels.cpp src/ui/pages.cpp src/ui/editor.cpp src/ui/link_ui.cpp src/ui/scroll.cpp src/ui/rack_view.cpp src/ui/piano.cpp src/ui/special_assignment.cpp
+  src/ui/panels.cpp src/ui/pages.cpp src/ui/editor.cpp src/ui/link_ui.cpp src/ui/link_inspector.cpp src/ui/scroll.cpp src/ui/rack_view.cpp src/ui/piano.cpp src/ui/special_assignment.cpp
   src/ui/preset_library.cpp src/ui/sample_library.cpp src/ui/sample_bank.cpp
   src/ui/sample_dialog.cpp src/ui/browser_model.cpp src/ui/preset_browser.cpp
   src/ui/preview_audio.cpp src/ui/preview_cache.cpp
@@ -229,7 +239,8 @@ set(ZAAGBAKER_UI_SOURCES
 # The editor without a window: theme, settings, skin baking and drawing. Each plugin has its own
 # copy: the effects build compiles it with ZAAGBAKER_EFFECTS (`define`), the instrument without.
 function(zaagbaker_editor_library target define)
-  add_library(${target} STATIC ${ZAAGBAKER_UI_SOURCES} "${ZAAGBAKER_GENERATED}/svg_assets_generated.h")
+  add_library(${target} STATIC ${ZAAGBAKER_UI_SOURCES} "${ZAAGBAKER_GENERATED}/svg_assets_generated.h"
+    "${ZAAGBAKER_GENERATED}/png_assets_generated.h")
   target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_include_directories(${target} PRIVATE "${ZAAGBAKER_GENERATED}" "${VST3SDK_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3")
@@ -253,8 +264,8 @@ set(VST3_PLUGIN_SOURCES
 
 # One VST3 plugin: the module, its editor and its bundle. `define` selects the build ("" for the
 # instrument, ZAAGBAKER_EFFECTS for the effects plugin), `name` is the plugin's name.
-#   Linux:   <build>/bundles/<name> Linux.vst3/Contents/x86_64-linux/<name> Linux.so
-#   Windows: <build>/bundles/<name> Windows.vst3/Contents/x86_64-win/<name> Windows.vst3
+#   Linux:   <build>/bundles/<name>.vst3/Contents/x86_64-linux/<name>.so
+#   Windows: <build>/bundles/<name>.vst3/Contents/x86_64-win/<name>.vst3
 function(zaagbaker_plugin target editor define name)
   add_library(${target} MODULE src/zaagbaker_synth.cpp src/ui/local_preview.cpp src/ui/update_check.cpp src/community/curl_transport.cpp
     "${VST3SDK_DIR}/public.sdk/source/vst/hosting/eventlist.cpp"
@@ -263,17 +274,18 @@ function(zaagbaker_plugin target editor define name)
   if(NOT "${define}" STREQUAL "")
     target_compile_definitions(${target} PRIVATE ${define})
   endif()
+  # The bundle and module names carry no OS: the host shows the same title everywhere, and a
+  # single name keeps release archives and install folders identical across platforms.
+  set(out "${name}")
   if(WIN32)
-    set(out "${name} Windows")
     set_target_properties(${target} PROPERTIES PREFIX "" SUFFIX ".vst3" OUTPUT_NAME "${out}")
-    target_link_libraries(${target} PRIVATE ${editor} sdk sdk_common pluginterfaces base zaagbaker_cairo CURL::libcurl shell32)
+    target_link_libraries(${target} PRIVATE ${editor} sdk sdk_common pluginterfaces base zaagbaker_cairo CURL::libcurl shell32 ole32 uuid)
     set(bundle "${CMAKE_BINARY_DIR}/bundles/${out}.vst3")
     add_custom_command(TARGET ${target} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle}/Contents/x86_64-win"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${target}>" "${bundle}/Contents/x86_64-win/${out}.vst3"
     )
   else()
-    set(out "${name} Linux")
     set_target_properties(${target} PROPERTIES PREFIX "" SUFFIX ".so" OUTPUT_NAME "${out}")
     target_link_libraries(${target} PRIVATE ${editor} sdk sdk_common pluginterfaces base zaagbaker_cairo PkgConfig::CURL X11::X11 ${CMAKE_DL_LIBS})
     # Do not export the vendored libraries' symbols into the host process.
@@ -286,7 +298,7 @@ function(zaagbaker_plugin target editor define name)
   endif()
 endfunction()
 
-# The instrument (ZAAGBAKER Linux) and the effects plugin (ZAAGBAKER FX Linux).
+# The instrument (ZAAGBAKER) and the effects plugin (ZAAGBAKER FX).
 zaagbaker_plugin(zaagbaker-plugin zaagbaker_ui "" "ZAAGBAKER")
 target_sources(zaagbaker-plugin PRIVATE src/ui/factory_install.cpp)
 target_link_libraries(zaagbaker-plugin PRIVATE zaagbaker_factory_assets)
@@ -414,6 +426,14 @@ add_executable(gate_trace_test tests/gate_trace_test.cpp)
 target_link_libraries(gate_trace_test PRIVATE zaagbaker_ui)
 add_test(NAME gate_trace_test COMMAND gate_trace_test)
 
+add_executable(eq_spectrum_test tests/eq_spectrum_test.cpp)
+target_link_libraries(eq_spectrum_test PRIVATE zaagbaker_ui)
+add_test(NAME eq_spectrum_test COMMAND eq_spectrum_test)
+
+add_executable(spread_bell_test tests/spread_bell_test.cpp)
+target_link_libraries(spread_bell_test PRIVATE zaagbaker_ui)
+add_test(NAME spread_bell_test COMMAND spread_bell_test)
+
 add_executable(pitch_layout_test tests/pitch_layout_test.cpp)
 target_link_libraries(pitch_layout_test PRIVATE zaagbaker_ui)
 add_test(NAME pitch_layout_test COMMAND pitch_layout_test)
@@ -443,6 +463,20 @@ add_executable(sample_wav_test tests/sample_wav_test.cpp)
 target_include_directories(sample_wav_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 add_test(NAME sample_wav_test COMMAND sample_wav_test)
 
+add_executable(bake_export_test tests/bake_export_test.cpp)
+target_include_directories(bake_export_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+add_test(NAME bake_export_test COMMAND bake_export_test)
+
+if(NOT WIN32 AND NOT APPLE)
+  add_executable(x11_file_drag_test tests/x11_file_drag_test.cpp)
+  target_include_directories(x11_file_drag_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(x11_file_drag_test PRIVATE X11::X11)
+  find_program(ZAAGBAKER_XVFB_RUN xvfb-run)
+  if(ZAAGBAKER_XVFB_RUN)
+    add_test(NAME x11_file_drag_test COMMAND "${ZAAGBAKER_XVFB_RUN}" -a $<TARGET_FILE:x11_file_drag_test>)
+  endif()
+endif()
+
 add_executable(sample_library_test tests/sample_library_test.cpp src/ui/sample_library.cpp src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp)
 target_include_directories(sample_library_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(sample_library_test PRIVATE zaagbaker_cairo)
@@ -458,6 +492,30 @@ if(NOT WIN32)
   target_compile_definitions(freezer_audio_test PRIVATE ZAAGBAKER_HEADLESS ZAAGBAKER_TESTING)
   target_link_libraries(freezer_audio_test PRIVATE sdk sdk_common pluginterfaces base Threads::Threads)
   add_test(NAME freezer_audio_test COMMAND freezer_audio_test)
+  add_executable(envelope_override_test tests/envelope_override_test.cpp src/ui/sample_bank.cpp src/ui/sample_library.cpp
+    src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp
+    "${VST3SDK_DIR}/public.sdk/source/main/pluginfactory.cpp"
+    "${VST3SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp")
+  target_include_directories(envelope_override_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${VST3SDK_DIR}")
+  target_compile_definitions(envelope_override_test PRIVATE ZAAGBAKER_HEADLESS ZAAGBAKER_TESTING)
+  target_link_libraries(envelope_override_test PRIVATE sdk sdk_common pluginterfaces base Threads::Threads)
+  add_test(NAME envelope_override_test COMMAND envelope_override_test)
+  add_executable(pitch_bend_test tests/pitch_bend_test.cpp src/ui/sample_bank.cpp src/ui/sample_library.cpp
+    src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp
+    "${VST3SDK_DIR}/public.sdk/source/main/pluginfactory.cpp"
+    "${VST3SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp")
+  target_include_directories(pitch_bend_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${VST3SDK_DIR}")
+  target_compile_definitions(pitch_bend_test PRIVATE ZAAGBAKER_HEADLESS ZAAGBAKER_TESTING)
+  target_link_libraries(pitch_bend_test PRIVATE sdk sdk_common pluginterfaces base Threads::Threads)
+  add_test(NAME pitch_bend_test COMMAND pitch_bend_test)
+  add_executable(pitch_bake_test tests/pitch_bake_test.cpp src/ui/sample_bank.cpp src/ui/sample_library.cpp
+    src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp
+    "${VST3SDK_DIR}/public.sdk/source/main/pluginfactory.cpp"
+    "${VST3SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp")
+  target_include_directories(pitch_bake_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${VST3SDK_DIR}")
+  target_compile_definitions(pitch_bake_test PRIVATE ZAAGBAKER_HEADLESS ZAAGBAKER_TESTING)
+  target_link_libraries(pitch_bake_test PRIVATE sdk sdk_common pluginterfaces base Threads::Threads)
+  add_test(NAME pitch_bake_test COMMAND pitch_bake_test)
   add_executable(ab_slots_test tests/ab_slots_test.cpp src/ui/sample_bank.cpp src/ui/sample_library.cpp
     src/ui/storage.cpp ${ZAAGBAKER_USER_PATHS_SOURCE} src/ui/theme.cpp
     "${VST3SDK_DIR}/public.sdk/source/main/pluginfactory.cpp"
@@ -470,6 +528,10 @@ if(NOT WIN32)
   target_include_directories(distortion_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(distortion_test PRIVATE zaagbaker_ui)
   add_test(NAME distortion_test COMMAND distortion_test)
+  add_executable(chord_resonator_test tests/chord_resonator_test.cpp)
+  target_include_directories(chord_resonator_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(chord_resonator_test PRIVATE zaagbaker_ui)
+  add_test(NAME chord_resonator_test COMMAND chord_resonator_test)
   add_executable(blend_test tests/blend_test.cpp)
   target_include_directories(blend_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(blend_test PRIVATE zaagbaker_ui)

@@ -234,10 +234,11 @@ std::string LinkPopover::range_text() const {
   const char* arrow = "   to   ";
   if (dest.kind == DestKind::Level) {
     // The level with the envelope at the bottom and at the top, as a share of the knob's.
-    const auto how = static_cast<LevelMode>(d.mode);
-    const double depth = std::min(1.0, static_cast<double>(d.strength));
-    return format("level %.0f %%", 100.0 * level_factor(how, depth, 0.0)) + arrow +
-           format("%.0f %%", 100.0 * level_factor(how, depth, 1.0));
+    const EnvLinks links = working();
+    const int at = find_link(links, selected_);
+    const RouteData route = at >= 0 ? links.routes[at] : make_route(env_, selected_, d.mode, d.strength);
+    return format("level %.0f %%", 100.0 * level_endpoint(route, false)) + arrow +
+           format("%.0f %%", 100.0 * level_endpoint(route, true));
   }
   if (dest.kind == DestKind::BandGain || dest.kind == DestKind::BandFreq || dest.kind == DestKind::BandQ) {
     const ModuleData* m = find_module(model_.preset().rack, dest.uid);

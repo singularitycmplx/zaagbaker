@@ -21,18 +21,24 @@ class SampleTap {
   // Called from the audio thread for each mono sample (the sum of both output channels).
   void push(float v) {
     const std::size_t w = write_.load(std::memory_order_relaxed);
-    buf_[w & (kSize - 1)] = v;
+    buf_[w & (kSize - 1)].store(v, std::memory_order_relaxed);
     write_.store(w + 1, std::memory_order_release);
   }
+
+  // Audio thread only. Older samples are ignored until the new stream fills the ring.
+  void reset() { write_.store(0, std::memory_order_release); }
 
   // Copies the newest `n` samples (n <= kSize) into out, oldest first.
   void latest(float* out, std::size_t n) const {
     const std::size_t w = write_.load(std::memory_order_acquire);
-    for (std::size_t i = 0; i < n; ++i) out[i] = buf_[(w - n + i) & (kSize - 1)];
+    const std::size_t available = std::min(n, w);
+    std::fill(out, out + n - available, 0.0f);
+    for (std::size_t i = 0; i < available; ++i)
+      out[n - available + i] = buf_[(w - available + i) & (kSize - 1)].load(std::memory_order_relaxed);
   }
 
  private:
-  std::array<float, kSize> buf_{};
+  std::array<std::atomic<float>, kSize> buf_{};
   std::atomic<std::size_t> write_{0};
 };
 
@@ -49,14 +55,23 @@ class SpectrumAnalyser {
     for (int p = 0; p < kPoints; ++p) db_[p] = -120.0;
   }
 
+  void reset() { db_.fill(-120.0); }
+
   // Reads the newest block from the tap and updates the curve. Peak-holds the falling edge a
   // little (fast attack, slow release) so the display reads like a meter, not a flicker.
-  void update(const SampleTap& tap, double sample_rate) {
+  void update(const SampleTap& tap, double sample_rate, const SampleTap* right = nullptr) {
     std::array<float, kFftSize> x{};
     tap.latest(x.data(), kFftSize);
     std::vector<std::complex<double>> spec(kFftSize);
     for (int i = 0; i < kFftSize; ++i) spec[i] = {x[i] * window_[i], 0.0};
     fft(spec);
+    std::vector<std::complex<double>> spec_right;
+    if (right) {
+      right->latest(x.data(), kFftSize);
+      spec_right.resize(kFftSize);
+      for (int i = 0; i < kFftSize; ++i) spec_right[i] = {x[i] * window_[i], 0.0};
+      fft(spec_right);
+    }
     // Power per bin, then averaged into the log-frequency points.
     const double norm = 2.0 / (0.5 * kFftSize);  // window gain and one-sided spectrum
     for (int p = 0; p < kPoints; ++p) {
@@ -66,7 +81,8 @@ class SpectrumAnalyser {
       const int b1 = std::min(kBins - 1, std::max(b0, static_cast<int>(std::ceil(f1 * kFftSize / sample_rate))));
       // Average the power over the bins in this slice (at least one bin, so low points still show).
       double power = 0.0;
-      for (int b = b0; b <= b1; ++b) power += std::norm(spec[b]);
+      for (int b = b0; b <= b1; ++b)
+        power += right ? 0.5 * (std::norm(spec[b]) + std::norm(spec_right[b])) : std::norm(spec[b]);
       power /= (b1 - b0 + 1);
       const double db = 10.0 * std::log10(power * norm * norm + 1e-18);
       const double prev = db_[p];

@@ -24,9 +24,11 @@ enum class ModuleType : uint8_t {
   Eq, Shaper, Flanger, Space, Saturator, HardClip, Phaser, Delay, TubeSat, Clipper, Gate, PitchShift,
   // One distortion with a mode: the saturator, the tube saturator or the hard clip. New modules use
   // it; the three above are the older separate modules, which saved presets still use.
-  Distortion
+  Distortion,
+  // Narrow resonant peaks tuned to a chord, across the spectrum.
+  ChordResonator
 };
-inline constexpr int kModuleTypes = 13;
+inline constexpr int kModuleTypes = 14;
 
 // One setting of a module. mod_scale is how far a modulation amount of 1 moves it; 0 means it
 // cannot be modulated.
@@ -37,7 +39,7 @@ struct ParamInfo {
   double mod_scale;
   int decimals;
 };
-inline constexpr int kMaxParams = 7;
+inline constexpr int kMaxParams = 10;
 
 struct ModuleInfo {
   const char* name;
@@ -77,11 +79,21 @@ inline constexpr ModuleInfo kModules[kModuleTypes] = {
       {"FORMANTS", "st", -12, 12, 0, 0, 1}}},
     // p[0] is the drive, as in the separate modules; p[1] is the mode: 0 saturator, 1 tube, 2 hard clip.
     {"DISTORTION", 4, 2, {{"DRIVE", "%", 0, 100, 25, 100.0, 1}, {"MODE", "", 0, 2, 0, 0, 0}}},
+    // p[0] is the chord (an index into dsp::kChords, the last being custom), p[1] is whether the root
+    // follows the note that is played, p[2] is the root (0 C .. 11 B) when it does not, p[7] the peak
+    // shape, p[8] the waterfall and p[9] the custom note mask. Of these, 0 to 2 and 7 to 9 are menus.
+    {"CHORD RESONATOR", 4, 10,
+     {{"CHORD", "", 0, 14, 0, 0, 0}, {"FOLLOW", "", 0, 1, 1, 0, 0}, {"ROOT", "", 0, 11, 0, 0, 0},
+      {"RESONANCE", "%", 0, 100, 70, 100.0, 1}, {"GAIN", "dB", -24, 24, 0, 24.0, 1},
+      {"MIX", "%", 0, 100, 60, 100.0, 1}, {"LOW CUT", "Hz", 20, 400, 120, 0, 0},
+      {"SHAPE", "", 0, 1, 0, 0, 0}, {"WATERFALL", "ms", 0, 50, 0, 0, 0}, {"MASK", "", 0, 4095, 0, 0, 0}}},
 };
 inline const ModuleInfo& module_info(ModuleType t) { return kModules[static_cast<int>(t)]; }
 
 // Parameter indices used by name.
 inline constexpr int kShaperMix = 0;
+inline constexpr int kChordParam = 0, kChordFollow = 1, kChordRoot = 2, kChordResonance = 3, kChordGain = 4,
+                     kChordMix = 5, kChordLowCut = 6, kChordShape = 7, kChordWaterfall = 8, kChordMask = 9;
 inline constexpr int kSpaceAmount = 0, kSpaceSideLowCut = 5;
 
 // ---- Module data ----
@@ -120,13 +132,31 @@ struct Rack {
 // The range of a preset's recommended tempo.
 inline constexpr int kMinRecommendedBpm = 20, kMaxRecommendedBpm = 400;
 
+// A freezer: a key, and the beat its envelopes hold at. A key of -1 is a free slot.
+struct FreezeKey {
+  int note = -1;
+  float beat = 0.0f;  // captured position measured in quarter-note beats
+};
+inline constexpr int kMaxFreezes = 8;
+
+// How a macro is played, besides its curve. `depth` scales everything the macro moves (negative
+// inverts, up to 2 overdrives). While `manual`, the macro rests at `position` (0..1 along its curve)
+// instead of following notes: a knob that sweeps the whole recorded move.
+struct MacroTune {
+  float depth = 1.0f;
+  float position = 0.0f;
+  bool manual = false;
+};
+inline constexpr float kMacroMinDepth = -1.0f, kMacroMaxDepth = 2.0f;
+
 struct Patch {
   const char* name = "";
   const char* author = "";  // community creator, retained in local copies
   int ideal_note = -1;  // MIDI pitch 0..127, or -1 when not specified
   int recommended_bpm = 0;  // tempo the preset is meant for, 20..400, or 0 when not specified
-  int freeze_note = -1;      // MIDI control key, or -1 when no freeze position is set
-  float freeze_beat = 0.0f;  // captured position measured in quarter-note beats
+  FreezeKey freezes[kMaxFreezes];  // the envelope freezers, in the order they were set
+  int bake_note = -1;        // the pitch baker's anchor key (rack/pitch_bake.h), or -1
+  int bake_below = 5, bake_above = 5;  // keys under and over the anchor
   Oscillator osc[kMaxOscs]{};  // by slot
   int osc_count = 0;           // how many slots are in use,
   int osc_order[kMaxOscs]{};   // and which, in the order shown
@@ -139,6 +169,7 @@ struct Patch {
   int mod_order[kModSources]{};
   bool macro[kModSources]{};
   int macro_mode[kModSources]{};  // 0: legacy envelope behavior; 1: once, 2: beat, 3: loop
+  MacroTune macro_tune[kModSources]{};
   // A route's target is a module parameter, see target_key(). 0 is no target.
   int route_count = 0;
   RouteData routes[kMaxRoutes]{};
@@ -189,6 +220,11 @@ void visit_module(M& m, F&& f) {
       f(d.comb_fb);
       f(d.comb_mix);
     }
+    // Added in later versions: these go at the end of the module, so older bodies still line up.
+    for (auto& d : m.eq.band) f(d.extra_peaks);
+    for (auto& d : m.eq.band) f(d.peaks);
+    for (auto& d : m.eq.band) f(d.spread_mode);
+    for (auto& d : m.eq.band) f(d.spread_dir);
   }
   if (m.type == ModuleType::Shaper) {
     f(m.shaper.points);
@@ -199,14 +235,16 @@ void visit_module(M& m, F&& f) {
 
 inline bool same_band(const BandData& a, const BandData& b) {
   return a.enabled == b.enabled && a.type == b.type && a.freq == b.freq && a.gain_db == b.gain_db && a.q == b.q &&
-         a.slope == b.slope && a.spread == b.spread && a.comb_fb == b.comb_fb && a.comb_mix == b.comb_mix;
+         a.slope == b.slope && a.spread == b.spread && a.comb_fb == b.comb_fb && a.comb_mix == b.comb_mix &&
+         a.extra_peaks == b.extra_peaks && a.peaks == b.peaks && a.spread_mode == b.spread_mode &&
+         a.spread_dir == b.spread_dir;
 }
 
 // The same type and settings (the uid is not compared).
 inline bool same_module(const ModuleData& a, const ModuleData& b) {
   if (a.type != b.type) return false;
   // Both are visited in the same order, so the fields pair up.
-  double values[2][5 + kMaxParams + kEqBands * 9 + 20] = {};
+  double values[2][5 + kMaxParams + kEqBands * 13 + 20] = {};
   int n[2] = {0, 0};
   const ModuleData* both[2] = {&a, &b};
   for (int k = 0; k < 2; ++k) visit_module(*both[k], [&](const auto& v) { values[k][n[k]++] = static_cast<double>(v); });
@@ -443,6 +481,18 @@ inline bool clear_oscillator(Patch& p, int slot) {
   p.osc[slot] = Oscillator{};
   return true;
 }
+// The preset's own pitch envelope, if it can be heard once switched on.
+inline bool has_pitch_envelope(const Patch& p) {
+  if (p.pitch.depth == 0.0f) return false;
+  bool moves = p.pitch.adsr;
+  for (int i = 0; i < std::clamp(p.pitch.points, 0, 12); ++i) moves = moves || p.pitch.pts[i].y != 0.5f;
+  for (int i = 0; moves && i < std::min(p.osc_count, kMaxOscs); ++i) {
+    const Oscillator& o = p.osc[p.osc_order[i]];
+    if (o.pitch_env && is_synth_kind(o.kind)) return true;
+  }
+  return false;
+}
+
 // The link every oscillator starts with: its level follows its envelope completely.
 inline RouteData osc_level_route(int osc) { return {osc, osc_level_target(osc), 1.0f, 0}; }
 
@@ -457,6 +507,11 @@ inline double level_factor(LevelMode mode, double depth, double env) {
   const double x = mode == LevelMode::Up ? env : (mode == LevelMode::Down ? 1.0 - env : env + 0.5);
   return (1.0 - depth) + depth * x;
 }
+inline double level_endpoint(const RouteData& r, bool end) {
+  return r.level_range ? static_cast<double>(r.lo) + (end ? r.amount : 0.0)
+                       : level_factor(level_mode(r), level_depth(r), end ? 1.0 : 0.0);
+}
+inline constexpr double kMaxLevelFactor = 1.5;  // also the upper end of the legacy CENTER mode
 
 inline bool modulatable(const ModuleData& m, int param) {
   if (param < 0) return false;
@@ -489,12 +544,32 @@ inline bool band_routed(const Patch& p, int uid, int band) {
 //   plain:    value * amount          (a positive amount modulates up, a negative one down)
 //   centered: (value - 0.5) * amount  (around the setting; this plugin's addition)
 // A switched-off envelope adds nothing.
+//
+// Every route also has a floor, `lo`, added to either form (what the route adds with its source at
+// the bottom, for a plain route), and a `curve` (-1..1) that bends the source first: above 0 it
+// starts late, below 0 early. With lo = 0 and curve = 0 a route is exactly the plain or centered
+// form above. The link inspector edits a route as its minimum and maximum, min = lo and
+// max = lo + amount, in the units of the destination.
 inline constexpr float kModIdle = -1.0f;  // as a source's value: it is not playing, so it moves nothing
+inline float route_curve(float x, float curve) {
+  if (curve == 0.0f) return x;
+  return std::pow(std::clamp(x, 0.0f, 1.0f), std::exp2(curve * 2.0f));
+}
+inline float route_shape(const RouteData& route, float value) {
+  const float x = route_curve(value, route.curve);
+  return (route.centered ? x - 0.5f : x) * route.amount + route.lo;
+}
+// What the route adds with its source at the bottom and at the top.
+inline float route_min(const RouteData& r) { return r.lo + (r.centered ? -0.5f * r.amount : 0.0f); }
+inline float route_max(const RouteData& r) { return route_min(r) + r.amount; }
+// A route that can move its target.
+inline bool route_live(const RouteData& r) { return r.amount != 0.0f || r.lo != 0.0f; }
 inline float route_offset(const Patch& p, const RouteData& route, float value) {
   if (value < 0.0f) return 0.0f;
-  if (p.macro[route.source]) return p.env[route.source].enabled ? value * route.amount : 0.0f;
-  if (!route.centered) return value * route.amount;
-  return p.env[route.source].enabled ? (value - 0.5f) * route.amount : 0.0f;
+  if (p.macro[route.source])
+    return p.env[route.source].enabled ? route_shape(route, value) * p.macro_tune[route.source].depth : 0.0f;
+  if (!route.centered) return route_shape(route, value);
+  return p.env[route.source].enabled ? route_shape(route, value) : 0.0f;
 }
 
 // The sum of the routes into one target.
@@ -524,7 +599,7 @@ inline bool target_moves(const Patch& p, int first, int span = 1) {
   for (int r = 0; r < p.route_count; ++r) {
     const RouteData& route = p.routes[r];
     if (route.target >= first && route.target < first + span && route.source >= 0 && route.source < kModSources &&
-        route.amount != 0.0f && p.env[route.source].enabled)
+        route_live(route) && p.env[route.source].enabled)
       return true;
   }
   return false;
@@ -556,6 +631,23 @@ struct EnvLinks {
   RouteData routes[kLinksPerEnvelope] = {};
 };
 
+// Brings a route's numbers into range; false if the amount is not a number.
+inline bool sanitize_route_values(RouteData& r) {
+  if (!std::isfinite(r.amount)) return false;
+  r.amount = std::clamp(r.amount, -16.0f, 16.0f);
+  r.lo = std::isfinite(r.lo) ? std::clamp(r.lo, -16.0f, 16.0f) : 0.0f;
+  r.curve = std::isfinite(r.curve) ? std::clamp(r.curve, -1.0f, 1.0f) : 0.0f;
+  r.centered = r.centered != 0;
+  if (r.level_range) {
+    const double a = std::clamp(level_endpoint(r, false), 0.0, kMaxLevelFactor);
+    const double b = std::clamp(level_endpoint(r, true), 0.0, kMaxLevelFactor);
+    r.lo = static_cast<float>(a);
+    r.amount = static_cast<float>(b - a);
+    r.centered = 0;
+  }
+  return true;
+}
+
 // Slots without a destination are not links.
 inline EnvLinks read_links(const Patch& p, int env) {
   EnvLinks out;
@@ -573,9 +665,7 @@ inline void write_links(Patch& p, int env, const EnvLinks& links) {
     for (int i = 0; i < std::clamp(links.count, 0, kLinksPerEnvelope) && n < kMaxRoutes; ++i) {
       RouteData r = links.routes[i];
       r.source = env;
-      if (!valid_target(p, r.target) || !std::isfinite(r.amount)) continue;
-      r.amount = std::clamp(r.amount, -16.0f, 16.0f);
-      r.centered = r.centered != 0;
+      if (!valid_target(p, r.target) || !sanitize_route_values(r)) continue;
       out[n++] = r;
     }
     placed = true;
@@ -599,10 +689,8 @@ inline void sanitize_routes(Patch& p) {
   for (int r = 0; r < std::clamp(p.route_count, 0, kMaxRoutes); ++r) {
     RouteData route = p.routes[r];
     if (route.source < 0 || route.source >= kModSources || !has_mod(p, route.source) || !valid_target(p, route.target) ||
-        !std::isfinite(route.amount))
+        !sanitize_route_values(route))
       continue;
-    route.amount = std::clamp(route.amount, -16.0f, 16.0f);
-    route.centered = route.centered != 0;
     p.routes[n++] = route;
   }
   p.route_count = n;
@@ -641,4 +729,20 @@ inline void sanitize_module(ModuleData& m) {
   if (m.type == ModuleType::Shaper) sanitize_shaper(m.shaper);
 }
 
+// The freezer on a key, its slot, or a free slot (-1 when there is none).
+inline int freeze_index(const Patch& patch, int note) {
+  if (note < 0) return -1;
+  for (int i = 0; i < kMaxFreezes; ++i)
+    if (patch.freezes[i].note == note) return i;
+  return -1;
+}
+inline int freeze_free_index(const Patch& patch) {
+  for (int i = 0; i < kMaxFreezes; ++i)
+    if (patch.freezes[i].note < 0) return i;
+  return -1;
+}
+inline const FreezeKey* freeze_of(const Patch& patch, int note) {
+  const int i = freeze_index(patch, note);
+  return i < 0 ? nullptr : &patch.freezes[i];
+}
 }  // namespace zaagbaker::ui

@@ -1,4 +1,4 @@
-// ZAAGBAKER Linux engine.
+// ZAAGBAKER engine.
 //
 // A native VST3 instrument: oscillators with tempo-synced shape envelopes (three in a factory
 // preset), samplers, eight modulation envelopes, and a signal path of effect modules
@@ -14,6 +14,7 @@
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -24,12 +25,14 @@
 
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstsinglecomponenteffect.h"
 
 #include "dsp.h"
+#include "dsp/bake_player.h"
 #include "dsp/beat_clock.h"
 #include "dsp/sample_player.h"
 #include "factory.h"
@@ -48,6 +51,7 @@
 #include "ui/zaagbaker_view.h"
 #endif
 #include "ui/editor_state.h"
+#include "ui/pitch_baker.h"
 #include "ui/sample_bank.h"
 #ifndef ZAAGBAKER_HEADLESS
 #include "ui/local_preview.h"
@@ -72,7 +76,11 @@ constexpr ParamID kTempoId = 2;  // fallback tempo when the host does not provid
 constexpr ParamID kClipColourId = zaagbaker::ui::kParamClipColour;
 // The master pitch: after every preset's path, so it is a plugin setting and not a module.
 constexpr ParamID kMasterPitchId = zaagbaker::ui::kParamMasterPitch;
+constexpr ParamID kPitchBendId = zaagbaker::ui::kParamPitchBend;
 constexpr double kMasterPitchRange = 24.0;  // semitones either way
+// MIDI pitch bend's standard range: a full deflection is two semitones. Pitch bend is speed
+// performance data, not a patch setting, so it is not in the editor and is never saved.
+constexpr double kPitchBendRange = 2.0;
 constexpr int kVoices = 16;
 constexpr int kOscs = zaagbaker::ui::kMaxOscs;  // oscillator slots
 
@@ -159,6 +167,17 @@ struct Adsr {
   }
 };
 
+// How far the envelope override's fader may move in one block and still count as a smooth move.
+constexpr double kOverrideSmoothBeats = 0.1;
+
+// Where a held ADSR is `ms` after its note-on, for the envelope override.
+double adsr_at(double ms, double attack_ms, double hold_ms, double decay_ms, double sustain) {
+  if (ms < attack_ms) return ms / attack_ms;
+  ms -= attack_ms + hold_ms;
+  if (ms < 0.0) return 1.0;
+  return ms < decay_ms ? 1.0 - (1.0 - sustain) * ms / decay_ms : sustain;
+}
+
 // ---------------------------------------------------------------------------
 // Oscillators
 // ---------------------------------------------------------------------------
@@ -181,6 +200,7 @@ struct Voice {
   int pitch = 60;
   int note_id = -1;
   double velocity = 0.0;
+  double tuning_semis = 0.0;  // the note's own detune (VST3 note-on tuning), in semitones
   double age = 0.0;            // samples since note-on
   double release_gain = 1.0;   // fade applied after note-off
   double phase[kOscs] = {};
@@ -188,15 +208,46 @@ struct Voice {
   double lp_state[kOscs] = {};
   Adsr osc_adsr[kOscs];
   Adsr pitch_adsr;
+  // Samples from the envelope override's restart of the beat-synced phases: negative while fading out to it.
+  int restart_age = 1 << 20;
   Voice() { std::fill(std::begin(env_cycle), std::end(env_cycle), -1.0); }
 };
 
-class ZaagBakerSynth final : public SingleComponentEffect {
+class ZaagBakerSynth final : public SingleComponentEffect, public IMidiMapping {
  public:
+  // IMidiMapping brings its own FUnknown base: keep one reference count for the whole component.
+  uint32 PLUGIN_API addRef() override { return SingleComponentEffect::addRef(); }
+  uint32 PLUGIN_API release() override { return SingleComponentEffect::release(); }
+  // The host maps MIDI pitch bend to the plugin's own parameter (VST3 has no pitch bend event).
+  // Every channel uses the same parameter: the synth is monophonic, so there is one bend at a time.
+  tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+    QUERY_INTERFACE(iid, obj, IMidiMapping::iid, IMidiMapping)
+    return SingleComponentEffect::queryInterface(iid, obj);
+  }
+  tresult PLUGIN_API getMidiControllerAssignment(int32 busIndex, int16 /*channel*/,
+                                                 CtrlNumber midiControllerNumber,
+                                                 ParamID& id) override {
+#ifndef ZAAGBAKER_EFFECTS
+    if (busIndex == 0 && midiControllerNumber == ControllerNumbers::kPitchBend) {
+      id = kPitchBendId;
+      return kResultTrue;
+    }
+#endif
+    return kResultFalse;
+  }
 #ifdef ZAAGBAKER_TESTING
   zaagbaker::ui::LiveState& test_live() { return live_; }
-  void test_patch(const Patch& patch) { *current_ = patch; chain_.load(*current_); control_counter_ = 0; }
+  void test_patch(const Patch& patch) {
+    *current_ = patch;
+    chain_.load(*current_);
+    rack_pitch_modules_.store(zaagbaker::ui::count_of(current_->rack, zaagbaker::ui::ModuleType::PitchShift));
+    control_counter_ = 0;
+    ++bake_epoch_;
+    bake_dirty_ = true;
+  }
   int test_voice_pitch() const { return voices_[0].pitch; }
+  zaagbaker::ui::NoteQueue& test_notes() { return notes_; }
+  void test_edit(const zaagbaker::ui::Edit& e) { edits_.push(e); }
   void test_set_alternate(const Patch& patch) {
     std::lock_guard<std::mutex> lock(load_mutex_);
     alternate_ = std::make_unique<Patch>(patch);
@@ -208,7 +259,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
 
   tresult PLUGIN_API initialize(FUnknown* context) override {
 #ifndef ZAAGBAKER_HEADLESS
-    diagnostics_ = std::make_shared<zaagbaker::ui::DiagnosticLog>();
+    if (!render_only_) diagnostics_ = std::make_shared<zaagbaker::ui::DiagnosticLog>();
     char log_message[128];
     std::snprintf(log_message, sizeof log_message, "initialize begin version=%s build=%s variant=%s", zaagbaker::kVersion, zaagbaker::kBuildId,
                   zaagbaker::kEffectsBuild ? "effects" : "instrument");
@@ -239,6 +290,14 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     // Used only when the host provides no tempo. Shape envelopes are tempo-synced.
     parameters.addParameter(new RangeParameter(STR16("Tempo"), kTempoId, STR16("BPM"), 40.0, 300.0,
                                                120.0, 0, ParameterInfo::kCanAutomate));
+    // The envelope override: a performance control over every envelope's beat position.
+    parameters.addParameter(STR16("Envelope Override On"), nullptr, 1, 0.0, ParameterInfo::kCanAutomate,
+                            zaagbaker::ui::kParamEnvelopeOverrideOn);
+    parameters.addParameter(STR16("Envelope Override Restart"), nullptr, 1, 0.0, ParameterInfo::kCanAutomate,
+                            zaagbaker::ui::kParamEnvelopeOverrideRestart);
+    parameters.addParameter(new RangeParameter(STR16("Envelope Override"), zaagbaker::ui::kParamEnvelopeOverride,
+                                               STR16("bt"), 0.0, zaagbaker::ui::kEnvelopeOverrideBeats, 0.0,
+                                               0, ParameterInfo::kCanAutomate));
     // Module settings: each moves the first module of its type in the signal path.
     const TChar* names[] = {STR16("Space Amount"), STR16("Side Low Cut"), STR16("Dry/Wet")};
     const TChar* units[] = {STR16("%"), STR16("Hz"), STR16("%")};
@@ -257,8 +316,17 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     parameters.addParameter(new RangeParameter(STR16("Master Pitch"), kMasterPitchId, STR16("st"),
                                                -kMasterPitchRange, kMasterPitchRange, 0.0, 0,
                                                ParameterInfo::kCanAutomate));
+    // MIDI pitch bend, from the host's MIDI mapping. The editor does not show it: the host's
+    // bend lane drives it directly.
+    parameters.addParameter(new RangeParameter(STR16("Pitch Bend"), kPitchBendId, STR16("st"),
+                                               -kPitchBendRange, kPitchBendRange, 0.0, 0,
+                                               ParameterInfo::kCanAutomate));
     parameters.addParameter(STR16("Key Mapped Pitch"), nullptr, 1, 1.0, ParameterInfo::kCanAutomate,
                             zaagbaker::ui::kParamKeyMappedPitch);
+    parameters.addParameter(new RangeParameter(STR16("Key Tracking Glide"), zaagbaker::ui::kParamKeyGlide, STR16("ms"),
+                                               0.0, zaagbaker::ui::kMaxKeyGlideMs, 0.0, 0, ParameterInfo::kCanAutomate));
+    parameters.addParameter(STR16("Key Tracking Legato"), nullptr, 1, 0.0, ParameterInfo::kCanAutomate,
+                            zaagbaker::ui::kParamKeyLegato);
     auto* legacy_algorithm = new StringListParameter(STR16("Pitch Algorithm (legacy)"), zaagbaker::ui::kParamPitchAlgorithmLegacy,
                                                      nullptr, ParameterInfo::kCanAutomate | ParameterInfo::kIsList);
     legacy_algorithm->appendString(STR16("Granular"));
@@ -283,10 +351,11 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     processContextRequirements.needTransportState().needProjectTimeMusic().needBarPositionMusic().needTempo()
         .needTimeSignature();
     chain_.set_gate_traces(live_.gate_trace);
+    chain_.set_eq_taps(live_.eq_taps.get());
     size_direct_delay();
 #if !defined(ZAAGBAKER_HEADLESS) && !defined(ZAAGBAKER_EFFECTS)
     // Before anything can read them: extract once, then play from the installed file.
-    if (!zaagbaker::ui::install_wavetables(zaagbaker::ui::config_dir()))
+    if (!render_only_ && !zaagbaker::ui::install_wavetables(zaagbaker::ui::config_dir()))
       zaagbaker::ui::diagnostic_log(diagnostics_, "installed wavetables unavailable; using built-in");
 #endif
 #ifndef ZAAGBAKER_EFFECTS
@@ -294,6 +363,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
 #endif
     select_preset(0);
 #if !defined(ZAAGBAKER_HEADLESS) && !defined(ZAAGBAKER_EFFECTS)
+    if (render_only_) return kResultOk;  // it is given its patch; nothing else is needed
     // Extract once on the non-audio initialization thread. Playback always reads the local file.
     if (!zaagbaker::ui::install_factory_library(zaagbaker::ui::config_dir()))
       zaagbaker::ui::diagnostic_log(diagnostics_, "factory library setup unavailable; will retry");
@@ -324,6 +394,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   }
 
   tresult PLUGIN_API terminate() override {
+    baker_.stop();
 #if !defined(ZAAGBAKER_HEADLESS) && !defined(ZAAGBAKER_EFFECTS)
     session_keeper_.reset();
 #endif
@@ -347,14 +418,27 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       chain_.reset();
       chain_.clear_master_pitch();
       key_pitch_.reset();
+      last_mapped_note_ = -1;
+      pitch_glide_.reset();
       std::fill(std::begin(freeze_setup_consumed_), std::end(freeze_setup_consumed_), false);
       std::fill(std::begin(freeze_runtime_consumed_), std::end(freeze_runtime_consumed_), false);
+      freeze_press_order_.fill(0);
+      freeze_press_serial_ = 0;
       freeze_held_note_ = -1;
+      freeze_frozen_audition_ = false;
       freeze_setup_mode_ = 0;
       freeze_audition_mode_ = -1;
       live_.freeze_preview_held.store(false, std::memory_order_relaxed);
       reset_samplers();
       samples_.load(*current_);  // a file that was missing may be back
+      bake_player_.kill();
+      std::fill(std::begin(bake_consumed_), std::end(bake_consumed_), false);
+      bake_dirty_ = true;
+#ifndef ZAAGBAKER_EFFECTS
+      if (!render_only_) baker_.start(&ZaagBakerSynth::render_bake);
+#endif
+    } else {
+      baker_.stop();
     }
     return SingleComponentEffect::setActive(state);
   }
@@ -403,6 +487,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   static constexpr int32 kMasterPitchTag = 0x43544950;  // "PITC": the master pitch tail
   static constexpr int32 kPitchSettingsTag = 0x5347504d;  // optional settings after the pitch tail
   static constexpr int32 kABTag = 0x41425331;  // "ABS1": the other of the two presets (A or B), after the settings
+  static constexpr int32 kKeyGlideTag = 0x31444c47;  // "GLD1": the key tracking glide time, after the two presets
+  static constexpr int32 kKeyLegatoTag = 0x3147454c;  // "LEG1": the key tracking legato switch, after the glide
 
   tresult PLUGIN_API getState(IBStream* state) override {
     if (!state) return kInvalidArgument;
@@ -473,6 +559,15 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       state->write(&n, sizeof(n), nullptr);
       if (n && state->write(const_cast<uint8_t*>(block->data()), n, nullptr) != kResultOk) return kResultFalse;
     }
+    int32 glide_tag = kKeyGlideTag;
+    float glide = key_glide_ms_.load(std::memory_order_relaxed);
+    if (state->write(&glide_tag, sizeof(glide_tag), nullptr) != kResultOk ||
+        state->write(&glide, sizeof(glide), nullptr) != kResultOk) return kResultFalse;
+    // The legato switch, last. States without it load with legato off.
+    int32 legato_tag = kKeyLegatoTag;
+    int32 legato = key_legato_.load(std::memory_order_relaxed) ? 1 : 0;
+    if (state->write(&legato_tag, sizeof(legato_tag), nullptr) != kResultOk ||
+        state->write(&legato, sizeof(legato), nullptr) != kResultOk) return kResultFalse;
     return kResultOk;
   }
 
@@ -596,6 +691,29 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     }();
     const int active_now = has_ab ? std::clamp(static_cast<int>(active_saved), 0, 1) : 0;
 
+    // States without the glide tail load with no glide.
+    float glide = 0.0f;
+    int32 glide_tag = 0;
+    if (!(state->read(&glide_tag, sizeof(glide_tag), &read) == kResultOk && read == sizeof(glide_tag) &&
+          glide_tag == kKeyGlideTag && state->read(&glide, sizeof(glide), &read) == kResultOk &&
+          read == sizeof(glide) && std::isfinite(glide))) {
+      glide = 0.0f;
+    }
+    glide = std::clamp(glide, 0.0f, static_cast<float>(zaagbaker::ui::kMaxKeyGlideMs));
+    key_glide_ms_.store(glide, std::memory_order_relaxed);
+    live_.key_glide_norm.store(static_cast<float>(glide / zaagbaker::ui::kMaxKeyGlideMs), std::memory_order_relaxed);
+    setParamNormalized(zaagbaker::ui::kParamKeyGlide, glide / zaagbaker::ui::kMaxKeyGlideMs);
+
+    // The legato switch: a state without it (or without the tag) has it off.
+    int32 legato = 0, legato_tag = 0;
+    if (!(state->read(&legato_tag, sizeof(legato_tag), &read) == kResultOk && read == sizeof(legato_tag) &&
+          legato_tag == kKeyLegatoTag && state->read(&legato, sizeof(legato), &read) == kResultOk && read == sizeof(legato))) {
+      legato = 0;
+    }
+    key_legato_.store(legato != 0, std::memory_order_relaxed);
+    live_.key_legato.store(legato != 0, std::memory_order_relaxed);
+    setParamNormalized(zaagbaker::ui::kParamKeyLegato, legato != 0 ? 1.0 : 0.0);
+
     static constexpr float lo[] = {10, 0, 0, -12}, hi[] = {40, 1, 20000, 12};
     for (int i = 0; i < zaagbaker::ui::kMasterPitchSettings; ++i) {
       if (!std::isfinite(settings[i])) settings[i] = zaagbaker::ui::kMasterSettingDefaults[i];
@@ -678,6 +796,11 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     take_ab_request();
     take_ab_clone();
 
+    // Pitch bend arrives as parameter changes (the host's MIDI mapping): keep every point, with
+    // its sample offset, so a bend glides as it was played rather than stepping once a block.
+    struct BendPoint { int offset; double value; };
+    BendPoint bend_points[256];
+    int bend_count = 0;
     bool preset_changed = false;
     if (data.inputParameterChanges) {
       for (int32 i = 0; i < data.inputParameterChanges->getParameterCount(); ++i) {
@@ -687,7 +810,17 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         ParamValue value = 0.0;
         if (queue->getPoint(queue->getPointCount() - 1, offset, value) != kResultOk) continue;
         const ParamID id = queue->getParameterId();
-        if (apply_host_value(id, value)) {
+        if (id == kPitchBendId) {
+#ifndef ZAAGBAKER_EFFECTS
+          for (int32 p = 0; p < queue->getPointCount() && bend_count < 256; ++p) {
+            int32 at = 0;
+            ParamValue bend = 0.5;
+            if (queue->getPoint(p, at, bend) != kResultOk) continue;
+            bend_points[bend_count++] = {std::clamp(at, 0, data.numSamples - 1),
+                                         std::clamp(static_cast<double>(bend), 0.0, 1.0)};
+          }
+#endif
+        } else if (apply_host_value(id, value)) {
           // done
         } else if (id == kPresetId) {
           select_preset(static_cast<int>(std::round(value * (kFactoryCount - 1))));
@@ -702,6 +835,20 @@ class ZaagBakerSynth final : public SingleComponentEffect {
                                  std::memory_order_relaxed);
         } else if (id == zaagbaker::ui::kParamKeyMappedPitch) {
           key_pitch_enabled_.store(value >= 0.5, std::memory_order_relaxed);
+        } else if (id == zaagbaker::ui::kParamKeyGlide) {
+          key_glide_ms_.store(static_cast<float>(std::clamp(value, 0.0, 1.0) * zaagbaker::ui::kMaxKeyGlideMs),
+                              std::memory_order_relaxed);
+        } else if (id == zaagbaker::ui::kParamKeyLegato) {
+          key_legato_.store(value >= 0.5, std::memory_order_relaxed);
+          live_.key_legato.store(value >= 0.5, std::memory_order_relaxed);
+        } else if (id == zaagbaker::ui::kParamEnvelopeOverrideOn) {
+          live_.envelope_override_on.store(value >= 0.5, std::memory_order_relaxed);
+        } else if (id == zaagbaker::ui::kParamEnvelopeOverrideRestart) {
+          live_.envelope_override_restart.store(value >= 0.5, std::memory_order_relaxed);
+        } else if (id == zaagbaker::ui::kParamEnvelopeOverride) {
+          live_.envelope_override_beats.store(
+              static_cast<float>(std::clamp(value, 0.0, 1.0) * zaagbaker::ui::kEnvelopeOverrideBeats),
+              std::memory_order_relaxed);
         } else if (id == zaagbaker::ui::kParamPitchAlgorithm) {
           pitch_algorithm_.store(std::clamp(static_cast<int>(std::round(value * 2.0)), 0, 2), std::memory_order_relaxed);
         } else if (id == zaagbaker::ui::kParamPitchAlgorithmLegacy) {
@@ -725,6 +872,21 @@ class ZaagBakerSynth final : public SingleComponentEffect {
                                      master_pitch_settings_[3].load(std::memory_order_relaxed));
     live_.pitch_algorithm.store(pitch_algorithm_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     live_.key_mapped_pitch.store(key_pitch_enabled_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    live_.key_legato.store(key_legato_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    live_.key_glide_norm.store(
+        static_cast<float>(key_glide_ms_.load(std::memory_order_relaxed) / zaagbaker::ui::kMaxKeyGlideMs),
+        std::memory_order_relaxed);
+    override_active_ = live_.envelope_override_on.load(std::memory_order_relaxed);
+    override_beat_ = live_.envelope_override_beats.load(std::memory_order_relaxed);
+    // A smooth move of the fader across a beat line restarts the oscillators, if that is switched on.
+    // A jump across one is not a beat being reached, so it does not.
+    override_restart_on_ = live_.envelope_override_restart.load(std::memory_order_relaxed);
+    const bool crossed = override_active_ && override_was_ &&
+                         std::floor(override_prev_beat_) != std::floor(override_beat_);
+    override_restart_ = crossed && override_restart_on_ &&
+                        std::fabs(override_beat_ - override_prev_beat_) <= kOverrideSmoothBeats;
+    override_was_ = override_active_;
+    override_prev_beat_ = override_beat_;
     live_.master_pitch_norm.store(
         static_cast<float>((master_pitch_st_.load(std::memory_order_relaxed) + kMasterPitchRange) / (2.0 * kMasterPitchRange)),
         std::memory_order_relaxed);
@@ -740,6 +902,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     if (sr != sample_rate_) {
       sample_rate_ = sr;
       chain_.set_rate(sr);
+      // About 1 ms: quick enough for a played bend, smooth enough for block-rate automation.
+      pitch_bend_smooth_ = 1.0 - std::exp(-1.0 / (0.001 * sr));
       const int new_unit = chain_.master_latency();
       const int new_rack_unit = zaagbaker::rack::MasterPitch::latency_for(sr, 100.0);
       const bool changed_unit = unit_latency_.exchange(new_unit, std::memory_order_relaxed) != new_unit;
@@ -757,6 +921,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     } else {
       live_.host_bpm.store(0.0f, std::memory_order_relaxed);
     }
+    const double song_bpm = bpm_;  // what the baked samples are made for
     // A preview runs at its own tempo, whatever the host says.
     if (preview_pos_ >= 0) bpm_ = preview_bpm_;
 
@@ -794,9 +959,17 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       if (pc.state & ProcessContext::kBarPositionValid) beat_origin = pc.barPositionMusic;
     }
     beat_clock_.begin_block(host_ppq_valid_, host_ppq_, bpm_ / (60.0 * sr), beat_length, beat_origin);
-    // Note events are applied at their sample offsets (the block is split at each event),
-    // not at the start of the block.
-    struct Ev { int offset; bool on; int pitch; float vel; };
+    // Note and pitch bend events are applied at their sample offsets (the block is split at each
+    // event), not at the start of the block.
+    struct Ev {
+      enum Kind : std::uint8_t { Note, Bend } kind;
+      int offset;
+      bool on;
+      int pitch;
+      float vel;
+      float tuning;  // note-on tuning, in cents
+      float bend;    // normalized pitch bend, 0.5 at the centre
+    };
     Ev evs[256];
     int ev_count = 0, ev_next = 0;
     if (data.inputEvents) {
@@ -808,19 +981,20 @@ class ZaagBakerSynth final : public SingleComponentEffect {
             int armed = -1;
             live_.ideal_note_capture.compare_exchange_strong(armed, event.noteOn.pitch, std::memory_order_relaxed);
           }
-          evs[ev_count++] = {event.sampleOffset, true, event.noteOn.pitch, event.noteOn.velocity};
+          evs[ev_count++] = {Ev::Note, event.sampleOffset, true, event.noteOn.pitch,
+                             event.noteOn.velocity, event.noteOn.tuning, 0.0f};
         } else if (event.type == Event::kNoteOffEvent)
-          evs[ev_count++] = {event.sampleOffset, false, event.noteOff.pitch, 0.0f};
+          evs[ev_count++] = {Ev::Note, event.sampleOffset, false, event.noteOff.pitch, 0.0f, 0.0f, 0.0f};
       }
     }
     // The editor's piano: its notes start the block, after the host's events at the same offset.
     notes_.drain([&](const zaagbaker::ui::NoteEvent& n) {
-      if (ev_count < 256) evs[ev_count++] = {0, n.on, n.pitch, n.velocity};
+      if (ev_count < 256) evs[ev_count++] = {Ev::Note, 0, n.on, n.pitch, n.velocity, 0.0f, 0.0f};
     });
     // A preview: 3 beats held, two eighth notes, 4 beats held, at its tempo (the library's preview
     // sequence). A preview that is replaced is let go first.
     if (cut_note_ >= 0 && ev_count < 256) {
-      evs[ev_count++] = {0, false, cut_note_, 0.0f};
+      evs[ev_count++] = {Ev::Note, 0, false, cut_note_, 0.0f, 0.0f, 0.0f};
       cut_note_ = -1;
     }
     if (preview_pos_ >= 0) {
@@ -834,11 +1008,14 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       for (const PreviewStep& step : kSteps) {
         const double at = step.beats * beat - preview_pos_;
         if (at < 0 || at >= data.numSamples || ev_count >= 256) continue;
-        evs[ev_count++] = {static_cast<int>(at), step.on, preview_note_, 0.9f};
+        evs[ev_count++] = {Ev::Note, static_cast<int>(at), step.on, preview_note_, 0.9f, 0.0f, 0.0f};
       }
       preview_pos_ += data.numSamples;
       if (preview_pos_ > 8.0 * beat) preview_pos_ = -1;
     }
+    for (int i = 0; i < bend_count && ev_count < 256; ++i)
+      evs[ev_count++] = {Ev::Bend, bend_points[i].offset, false, 0, 0.0f, 0.0f,
+                         static_cast<float>(bend_points[i].value)};
     std::stable_sort(evs, evs + ev_count, [](const Ev& a, const Ev& b) { return a.offset < b.offset; });
 
     if (data.numOutputs == 0 || data.outputs[0].numChannels < 1) return kResultOk;
@@ -889,15 +1066,20 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     if (osc_gain_s_ < 0.0) osc_gain_s_ = osc_gain_target;
     find_level_links(preset);
     take_samples(preset);
+    const zaagbaker::ui::BakeBlock bake_keys = take_bake(preset, sr, song_bpm, data.processMode == kOffline);
     const std::size_t direct_latency = std::min(
         static_cast<std::size_t>(getLatencySamples()), direct_delay_[0].size() - 1);
+    const std::size_t rack_latency =
+        direct_latency - std::min(direct_latency, static_cast<std::size_t>(chain_.master_latency()));
 
     for (int32 s = 0; s < data.numSamples; ++s) {
       const int setup = live_.freeze_setup.load(std::memory_order_relaxed);
       if (setup != freeze_setup_mode_) {
-        if (freeze_setup_mode_ == 2 && freeze_audition_mode_ != 2) note_off(freeze_audition_note_);
+        if (freeze_setup_mode_ == 2 && freeze_audition_mode_ != zaagbaker::ui::kFreezeAuditionOff) note_off(freeze_audition_note_);
         freeze_setup_mode_ = setup;
         freeze_held_note_ = -1;
+        freeze_press_order_.fill(0);
+        freeze_frozen_audition_ = false;
         live_.freeze_preview_held.store(false, std::memory_order_relaxed);
         freeze_audition_beats_ = 0;
         freeze_audition_mode_ = -1;
@@ -907,31 +1089,47 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         control_counter_ = 0;
       }
       if (setup == 2) {
-        const int mode = std::clamp(live_.freeze_audition_mode.load(std::memory_order_relaxed), 0, 2);
+        const int mode =
+            std::clamp(live_.freeze_audition_mode.load(std::memory_order_relaxed), 0, zaagbaker::ui::kFreezeAuditionModes - 1);
         if (mode != freeze_audition_mode_) {
-          if (freeze_audition_mode_ >= 0 && freeze_audition_mode_ != 2) note_off(freeze_audition_note_);
+          if (freeze_audition_mode_ >= 0 && freeze_audition_mode_ != zaagbaker::ui::kFreezeAuditionOff)
+            note_off(freeze_audition_note_);
           freeze_audition_mode_ = mode;
+          freeze_frozen_audition_ = mode == zaagbaker::ui::kFreezeAuditionFrozen;
           freeze_audition_beats_ = 0;
           freeze_held_note_ = -1;
           live_.freeze_preview_held.store(false, std::memory_order_relaxed);
-          if (mode != 2) note_on(freeze_audition_note_, 0.8f, s);
+          if (mode != zaagbaker::ui::kFreezeAuditionOff) note_on(freeze_audition_note_, 0.8f, s);
           control_counter_ = 0;
         }
-        if (mode != 2) {
+        if (mode != zaagbaker::ui::kFreezeAuditionOff) {
           const double previous = freeze_audition_beats_;
           freeze_audition_beats_ += bpm_ / (60.0 * sr);
-          if (mode == 1 && std::floor(freeze_audition_beats_) > std::floor(previous)) {
+          if (mode == zaagbaker::ui::kFreezeAuditionEachBeat && std::floor(freeze_audition_beats_) > std::floor(previous)) {
             note_off(freeze_audition_note_);
             note_on(freeze_audition_note_, 0.8f, s);
           }
         }
       }
-      if (setup == 0 && freeze_held_note_ >= 0 && freeze_held_note_ != preset.freeze_note) {
-        freeze_held_note_ = -1;
-        control_counter_ = 0;
+      if (setup == 0 && freeze_held_note_ >= 0 && zaagbaker::ui::freeze_index(preset, freeze_held_note_) < 0) {
+        freeze_press_order_[freeze_held_note_] = 0;
+        select_held_freezer(preset);
+      }
+      // In the wizard, the held key follows the duty cycle slider, and its capture with it. The
+      // frozen audition follows it too, so the duty cycle is heard before any key is assigned.
+      if (setup == 2 && (freeze_held_note_ >= 0 || freeze_frozen_audition_)) {
+        freeze_active_beat_ = live_.freeze_slider_beat.load(std::memory_order_relaxed);
+        if (freeze_held_note_ >= 0)
+          live_.freeze_capture.store(zaagbaker::ui::pack_freeze_capture(freeze_held_note_, freeze_active_beat_),
+                                     std::memory_order_release);
       }
       while (ev_next < ev_count && evs[ev_next].offset <= s) {
         const Ev& e = evs[ev_next++];
+        if (e.kind == Ev::Bend) {
+          // Normalized to the bend parameter's range: 0.5 at the centre, 1 at +2 semitones.
+          pitch_bend_target_ = 2.0 * e.bend - 1.0;
+          continue;
+        }
         if (e.pitch >= 0 && e.pitch <= 127 && !e.on && freeze_setup_consumed_[e.pitch]) {
           freeze_setup_consumed_[e.pitch] = false;
           if (freeze_held_note_ == e.pitch) {
@@ -944,7 +1142,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         }
         if (e.pitch >= 0 && e.pitch <= 127 && !e.on && freeze_runtime_consumed_[e.pitch]) {
           freeze_runtime_consumed_[e.pitch] = false;
-          if (freeze_held_note_ == e.pitch) freeze_held_note_ = -1;
+          freeze_press_order_[e.pitch] = 0;
+          if (setup == 0 && freeze_held_note_ == e.pitch) select_held_freezer(preset);
           live_.key_down[e.pitch].store(false, std::memory_order_relaxed);
           control_counter_ = 0;
           continue;
@@ -952,12 +1151,11 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         if (setup == 2 && e.on && e.pitch >= 0 && e.pitch <= 127) {
           freeze_setup_consumed_[e.pitch] = true;
           live_.key_down[e.pitch].store(true, std::memory_order_relaxed);
-          if (freeze_audition_mode_ == 2 || !zaagbaker::ui::freeze_note_assignable(preset, e.pitch)) {
+          if (freeze_audition_mode_ == zaagbaker::ui::kFreezeAuditionOff || !zaagbaker::ui::freeze_can_assign(preset, e.pitch)) {
             live_.freeze_rejected_note.store(e.pitch, std::memory_order_relaxed);
           } else {
             freeze_held_note_ = e.pitch;
-            freeze_active_beat_ = static_cast<float>(zaagbaker::ui::freeze_capture_beats(
-                preset, freeze_audition_beats_, freeze_audition_mode_ == 1));
+            freeze_active_beat_ = live_.freeze_slider_beat.load(std::memory_order_relaxed);
             live_.freeze_capture.store(zaagbaker::ui::pack_freeze_capture(e.pitch, freeze_active_beat_), std::memory_order_release);
             live_.freeze_rejected_note.store(-1, std::memory_order_relaxed);
             live_.freeze_preview_held.store(true, std::memory_order_relaxed);
@@ -965,19 +1163,35 @@ class ZaagBakerSynth final : public SingleComponentEffect {
           control_counter_ = 0;
           continue;
         }
-        if (setup == 0 && e.on && e.pitch >= 0 && e.pitch <= 127 &&
-            e.pitch == preset.freeze_note && zaagbaker::ui::freeze_note_assignable(preset, e.pitch)) {
+        const zaagbaker::ui::FreezeKey* freezer =
+            setup == 0 && e.on && e.pitch >= 0 && e.pitch <= 127 ? zaagbaker::ui::freeze_of(preset, e.pitch) : nullptr;
+        if (freezer && zaagbaker::ui::freeze_note_assignable(preset, e.pitch)) {
           freeze_runtime_consumed_[e.pitch] = true;
+          freeze_press_order_[e.pitch] = ++freeze_press_serial_;
           freeze_held_note_ = e.pitch;
-          freeze_active_beat_ = preset.freeze_beat;
+          freeze_active_beat_ = freezer->beat;
           live_.key_down[e.pitch].store(e.on, std::memory_order_relaxed);
           control_counter_ = 0;
           continue;
         }
+        if (e.pitch >= 0 && e.pitch <= 127 && !e.on && bake_consumed_[e.pitch]) {
+          bake_consumed_[e.pitch] = false;
+          if (bake_key_ == e.pitch) bake_player_.stop();
+          live_.key_down[e.pitch].store(false, std::memory_order_relaxed);
+          continue;
+        }
+        if (e.on && e.pitch >= 0 && e.pitch <= 127 && bake_keys.has(e.pitch)) {
+          start_bake_key(e.pitch, e.pitch - bake_keys.anchor + zaagbaker::dsp::kBakeMaxReach);
+          continue;
+        }
         if (key_pitch_.event(e.pitch, e.on)) {
           live_.key_down[e.pitch].store(e.on, std::memory_order_relaxed);
-        } else if (e.on) note_on(e.pitch, e.vel, s);
-        else note_off(e.pitch);
+        } else if (e.on) {
+          bake_player_.stop();  // one note at a time
+          note_on(e.pitch, e.vel, s, e.tuning);
+        } else {
+          note_off(e.pitch);
+        }
       }
       const bool held = voices_[0].active && voices_[0].gate;
       const bool beat = host_ppq_valid_ ? beat_clock_.next()
@@ -985,15 +1199,28 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       if (beat) {
         macro_beat_start_ = env_clock_;
         since_beat_ = 0.0;
-        if (voices_[0].active && voices_[0].gate)
+        if (voices_[0].active && voices_[0].gate && !override_active_)
           trigger_samplers(preset, voices_[0].velocity, true, sr);
       } else {
         since_beat_ = (host_ppq_valid_ || held) ? since_beat_ + 1.0 : kNoBeat;
       }
+      // A restart: the oscillators start over on this sample (and any sampler with a beat trigger).
+      if (override_restart_) {
+        override_restart_ = false;
+        voices_[0].restart_age = 0;
+        if (voices_[0].active && voices_[0].gate) trigger_samplers(preset, voices_[0].velocity, true, sr);
+      }
       const int mapped_note = key_pitch_.current();
-      const double pitch_st = mapped_note >= 0 ? mapped_note - zaagbaker::rack::KeyPitch::center
-                                                : master_pitch_st_.load(std::memory_order_relaxed);
+      const double pitch_target = mapped_note >= 0 ? mapped_note - zaagbaker::rack::KeyPitch::center
+                                                    : master_pitch_st_.load(std::memory_order_relaxed);
+      const double glide_ms = key_glide_ms_.load(std::memory_order_relaxed);
+      const double pitch_st = pitch_glide_.next(pitch_target, mapped_note, glide_ms * 0.001 * sr,
+                                                key_legato_.load(std::memory_order_relaxed));
       chain_.set_master_pitch(pitch_st);
+      // A key-tracked note with no glide is an instant change, not a portamento: snap the
+      // pitch shifter too, whose own 20 ms smoothing would otherwise sound like glide.
+      if (mapped_note != last_mapped_note_ && glide_ms <= 0.0) chain_.snap_master_pitch(pitch_st);
+      last_mapped_note_ = mapped_note;
       live_.effective_pitch_norm.store(static_cast<float>((pitch_st + kMasterPitchRange) / (2.0 * kMasterPitchRange)),
                                        std::memory_order_relaxed);
       mod_age_ += 1.0;
@@ -1004,6 +1231,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         control_counter_ = kControlPeriod - 1;
         update_modulation(preset, sr);
       }
+      // One short glide so a stepped host bend still moves smoothly from sample to sample.
+      pitch_bend_semis_ += pitch_bend_smooth_ * (pitch_bend_target_ * kPitchBendRange - pitch_bend_semis_);
       double mix = 0.0;
       bool any_active = false;
       for (auto& v : voices_) {
@@ -1034,12 +1263,28 @@ class ZaagBakerSynth final : public SingleComponentEffect {
 
       osc_gain_s_ += smooth_k_ * (osc_gain_target - osc_gain_s_);
       double xl = 0.0, xr = 0.0;
+      const int played = voice_started_ ? voices_[0].pitch : -1;
+      chain_.set_note(played);
+      if (played != shown_note_) {
+        shown_note_ = played;
+        live_.played_note.store(played, std::memory_order_relaxed);
+      }
       chain_.process_stereo((mix + sampled.path_left) * osc_gain_s_, (mix + sampled.path_right) * osc_gain_s_, xl, xr);
 
       double yl = xl * master, yr = xr * master;
+      // Baked keys are already through the path: they wait out the rack's delay and join ahead of
+      // the master pitch, so it moves them as it moves the live sound.
+      const std::size_t size = direct_delay_[0].size();
+      double baked_left = 0.0, baked_right = 0.0;
+      bake_player_.render(bake_audio_, sr, baked_left, baked_right);
+      if (right == left) baked_left = baked_right = 0.5 * (baked_left + baked_right);
+      baked_delay_[0][direct_at_] = baked_left;
+      baked_delay_[1][direct_at_] = baked_right;
+      const std::size_t baked_from = (direct_at_ + size - rack_latency) % size;
+      yl += baked_delay_[0][baked_from] * master;
+      yr += baked_delay_[1][baked_from] * master;
       chain_.process_master(yl, yr);
       // Samples routed around the path join here, delayed by as much as the path delays.
-      const std::size_t size = direct_delay_[0].size();
       direct_delay_[0][direct_at_] = sampled.left;
       direct_delay_[1][direct_at_] = sampled.right;
       const std::size_t from = (direct_at_ + size - direct_latency) % size;
@@ -1083,6 +1328,9 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       ctx.render_local_preview = zaagbaker::ui::render_local_preview;
 #endif
       ctx.load_samples = [this](const Patch& patch) { samples_.load(patch); };
+      ctx.bake_snapshot = [this](const Patch& patch, const zaagbaker::ui::BakeBlock& block) {
+        return baker_.snapshot(patch, block);
+      };
       ctx.edits = &edits_;
       ctx.notes = &notes_;
       ctx.live = &live_;
@@ -1169,6 +1417,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   void apply_edit_live(const zaagbaker::ui::Edit& e) {
     const bool had = zaagbaker::ui::has_osc(*current_, e.uid);
     zaagbaker::ui::apply_edit(*current_, e);
+    bake_dirty_ = true;
     // An oscillator that appeared or went starts from silence.
     if ((e.kind == zaagbaker::ui::EditKind::OscAdd || e.kind == zaagbaker::ui::EditKind::OscRemove) &&
         had != zaagbaker::ui::has_osc(*current_, e.uid))
@@ -1319,6 +1568,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         static_cast<std::size_t>(most_modules) *
             static_cast<std::size_t>(zaagbaker::rack::MasterPitch::latency_for(sample_rate_, 100.0)) + 1;
     for (auto& channel : direct_delay_) channel.assign(size, 0.0);
+    for (auto& channel : baked_delay_) channel.assign(size, 0.0);
     direct_at_ = 0;
   }
 
@@ -1326,6 +1576,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     for (auto& player : players_) player.kill();
     for (auto& pos : live_.sample_pos) pos.store(-1.0f, std::memory_order_relaxed);
     for (auto& channel : direct_delay_) std::fill(channel.begin(), channel.end(), 0.0);
+    for (auto& channel : baked_delay_) std::fill(channel.begin(), channel.end(), 0.0);
     path_hold_ = 0;
     since_beat_ = kNoBeat;
     beat_clock_.reset();
@@ -1382,6 +1633,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
                      osc_mod_[o][zaagbaker::ui::OscSemitone] * 12.0 + osc_mod_[o][zaagbaker::ui::OscFine];
       if (osc.sampler.pitch == static_cast<int>(zaagbaker::ui::SamplePitch::Keytracked))
         semis += sample_note_[o] - osc.sampler.root;
+      // Pitch bend and the note's own tuning move the sample too, like the synth oscillators.
+      semis += pitch_bend_semis_ + v.tuning_semis;
       const double gain = lvl_s_[o] * level_gain(o, preset, sr, 1.0);
       osc_env_gain_[o] = static_cast<float>(lvl_s_[o] > 0.0 ? gain / lvl_s_[o] : 1.0);
       const bool direct = osc.sampler.route == static_cast<int>(SampleRoute::Master);
@@ -1414,6 +1667,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     blend_s_[o] = osc.blend;
     std::fill(std::begin(level_target_[o]), std::end(level_target_[o]), 0.0);
     std::fill(std::begin(level_s_[o]), std::end(level_s_[o]), 0.0);
+    std::fill(std::begin(level_range_s_[o]), std::end(level_range_s_[o]), LevelRange{});
     std::fill(std::begin(osc_mod_[o]), std::end(osc_mod_[o]), 0.0);
     sync_env_[o] = -1;
     osc_env_gain_[o] = 1.0f;
@@ -1434,6 +1688,14 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     macro_previewed_ = previewed;
     for (int i = 0; i < zaagbaker::ui::kModSources; ++i) {
       const auto& e = preset.env[i];
+      if (preset.macro[i] && preset.macro_tune[i].manual && e.enabled) {
+        // Held at its position knob: the recorded move, swept by hand.
+        const double x = std::clamp(static_cast<double>(preset.macro_tune[i].position), 0.0, 1.0);
+        value[i] = shape_eval(e.pts, e.points, x);
+        live_.env_pos[i].store(static_cast<float>(x), std::memory_order_relaxed);
+        live_.env_value[i].store(value[i], std::memory_order_relaxed);
+        continue;
+      }
       if (preset.macro[i]) {
         const int mode = preset.macro_mode[i];
         const bool preview = previewed == i;
@@ -1444,7 +1706,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
             alone ? (mode == 2 ? std::fmod(macro_preview_clock_, 1.0) : macro_preview_clock_)
                   : std::max(0.0, env_clock_ - (mode == 2 ? macro_beat_start_ : 0.0));
         const double progress = elapsed / std::max(0.001, static_cast<double>(e.beats));
-        const double x = !running ? 0.0 : mode == 3 ? progress - std::floor(progress) : std::min(progress, 1.0);
+        double x = !running ? 0.0 : mode == 3 ? progress - std::floor(progress) : std::min(progress, 1.0);
+        if (running && override_active_) x = ui::envelope_override_position(override_beat_, e.beats, mode);
         value[i] = running ? shape_eval(e.pts, e.points, x) : 0.0f;
         live_.env_pos[i].store(static_cast<float>(x), std::memory_order_relaxed);
         live_.env_value[i].store(value[i], std::memory_order_relaxed);
@@ -1463,8 +1726,10 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       } else {
         x = std::clamp((env_clock_ - env_start_[i]) / beats, 0.0, 1.0);  // one-shot from its start
       }
-      if (freeze_held_note_ >= 0)
+      if (freeze_held_note_ >= 0 || freeze_frozen_audition_)
         x = ui::freeze_envelope_position(freeze_active_beat_, beats, mode);
+      else if (override_active_)
+        x = ui::envelope_override_position(override_beat_, beats, mode);
       value[i] = static_cast<float>(shape_eval(e.pts, e.points, x));
       // The editor's playhead shows the same position as the audio envelope. It is only drawn
       // while a note is held (see note_held in LiveState).
@@ -1500,6 +1765,118 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     chain_.load(*current_);
     for (auto& player : players_) player.kill();
     control_counter_ = 0;
+    // Another sound: its samples, not the last one's.
+    bake_player_.kill();
+    ++bake_epoch_;
+    bake_dirty_ = true;
+  }
+
+  // ---- Pitch baker ----
+
+  // Once per block: asks for samples when the sound, tempo, rate or keys change, and takes the
+  // newest. Returns the keys the synth plays, or none.
+  zaagbaker::ui::BakeBlock take_bake(const Patch& p, double sr, double bpm, bool offline) {
+    namespace ui = zaagbaker::ui;
+    ui::BakeBlock block = ui::block_of(p);
+    const int anchor = live_.bake_preview.load(std::memory_order_relaxed);
+    if (anchor >= 0) {  // the wizard's keys, while it is open
+      block.anchor = anchor;
+      block.below = live_.bake_preview_below.load(std::memory_order_relaxed);
+      block.above = live_.bake_preview_above.load(std::memory_order_relaxed);
+    }
+    const bool wanted = ui::bake_block_problem(p, block) == nullptr;
+    if (wanted != bake_wanted_ || (wanted && (bake_dirty_ || sr != bake_rate_ || std::fabs(bpm - bake_bpm_) > 0.005 ||
+                                             block != bake_block_))) {
+      if (baker_.request(p, block, sr, bpm, bake_epoch_, wanted, offline)) {
+        bake_wanted_ = wanted;
+        bake_dirty_ = false;
+        bake_rate_ = sr;
+        bake_bpm_ = bpm;
+        bake_block_ = block;
+      }
+    }
+    // An offline render must not run ahead of the samples.
+    if (offline && wanted) baker_.wait();
+    const zaagbaker::dsp::BakeSet* set = baker_.acquire();
+    bake_audio_ = set && set->epoch == bake_epoch_ ? set->audio.get() : nullptr;
+    live_.bake_ready.store(wanted && ui::bake_covers(bake_audio_, block), std::memory_order_relaxed);
+    for (int i = 0; i < zaagbaker::dsp::kBakeSlots; ++i)
+      live_.bake_progress[i].store(baker_.progress(i), std::memory_order_relaxed);
+    live_.bake_busy.store(wanted && baker_.busy(), std::memory_order_release);
+    if (!wanted) {
+      bake_player_.stop();
+      return {};
+    }
+    return block;
+  }
+
+  // A baked key takes over from the synth voice and its samplers.
+  void start_bake_key(int pitch, int index) {
+    std::fill(std::begin(held_), std::end(held_), false);
+    Voice& v = voices_[0];
+    if (v.active) {
+      live_.key_down[v.pitch].store(false, std::memory_order_relaxed);
+      v.gate = false;
+      for (auto& a : v.osc_adsr) a.gate_off(10.0, sample_rate_);
+      v.pitch_adsr.gate_off(10.0, sample_rate_);
+    }
+    for (auto& player : players_) player.stop();
+    bake_consumed_[pitch] = true;
+    bake_key_ = pitch;
+    bake_player_.start(index);
+    live_.key_down[pitch].store(true, std::memory_order_relaxed);
+  }
+
+  // One baked sample, before resampling: a second instance of the synth, run offline.
+  static bool render_bake(const Patch& patch, int note, double sr, double bpm, std::size_t frames,
+                          std::vector<float>& out, const std::atomic<bool>& stop, std::atomic<float>& progress) {
+    constexpr int kBlock = 512;
+    auto synth = std::make_unique<ZaagBakerSynth>();
+    synth->render_only_ = true;
+    if (synth->initialize(nullptr) != kResultOk) return false;
+    ProcessSetup setup{kOffline, kSample32, kBlock, sr};
+    bool ok = synth->setupProcessing(setup) == kResultOk;
+    if (ok) {
+      *synth->current_ = patch;
+      synth->key_pitch_enabled_.store(false);
+      ok = synth->setActive(true) == kResultOk;
+    }
+    if (ok) {
+      synth->select_preset(synth->preset_index_);  // set the path up for the patch
+      std::size_t skip = synth->getLatencySamples();
+      synth->notes_.push({note, true, 0.8f});
+      float left[kBlock], right[kBlock];
+      float* channels[] = {left, right};
+      out.reserve(frames * 2);
+      for (std::size_t done = 0; out.size() < frames * 2 && ok; done += kBlock) {
+        AudioBusBuffers bus{};
+        bus.numChannels = 2;
+        bus.channelBuffers32 = channels;
+        ProcessContext context{};
+        context.sampleRate = sr;
+        context.tempo = bpm;
+        context.projectTimeMusic = static_cast<double>(done) * bpm / (60.0 * sr);
+        context.state = ProcessContext::kPlaying | ProcessContext::kTempoValid | ProcessContext::kProjectTimeMusicValid;
+        ProcessData data{};
+        data.processMode = kOffline;
+        data.symbolicSampleSize = kSample32;
+        data.numSamples = kBlock;
+        data.numOutputs = 1;
+        data.outputs = &bus;
+        data.processContext = &context;
+        ok = !stop.load() && synth->process(data) == kResultOk;
+        for (int i = 0; i < kBlock && out.size() < frames * 2; ++i) {
+          if (skip) { --skip; continue; }
+          out.push_back(std::isfinite(left[i]) ? left[i] : 0.0f);
+          out.push_back(std::isfinite(right[i]) ? right[i] : 0.0f);
+        }
+        // The last of it is the resampling.
+        progress.store(0.95f * static_cast<float>(out.size()) / static_cast<float>(frames * 2));
+      }
+      synth->setActive(false);
+    }
+    synth->terminate();
+    return ok;
   }
 
   // Which envelopes move each oscillator's level, from the patch's routes.
@@ -1510,6 +1887,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     for (int o = 0; o < kOscs; ++o) {
       sync_env_[o] = -1;
       for (double& d : level_target_[o]) d = 0.0;
+      for (auto& range : level_range_target_[o]) range = {};
     }
     for (int r = 0; r < std::min(p.route_count, ui::kMaxRoutes); ++r) {
       const zaagbaker::RouteData& route = p.routes[r];
@@ -1522,9 +1900,14 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       level[j] = true;
       if (seen[o][j]) continue;
       seen[o][j] = true;
-      level_mode_[o][j] = ui::level_mode(route);
-      if (!p.env[j].enabled || route.amount == 0.0f) continue;
-      if (p.osc[o].enabled) level_target_[o][j] = ui::level_depth(route);
+      if (!route.level_range) level_mode_[o][j] = ui::level_mode(route);
+      if (!p.env[j].enabled || (!route.level_range && route.amount == 0.0f)) continue;
+      if (p.osc[o].enabled) {
+        if (route.level_range)
+          level_range_target_[o][j] = {ui::level_endpoint(route, false) - 1.0, ui::level_endpoint(route, true) - 1.0};
+        else
+          level_target_[o][j] = ui::level_depth(route);
+      }
       // Phase sync follows the loop of the first looping envelope on the level.
       if (p.env[j].loop && !p.osc[o].legacy_adsr && (sync_env_[o] < 0 || j < sync_env_[o])) sync_env_[o] = j;
     }
@@ -1532,6 +1915,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     for (int o = 0; o < kOscs; ++o) {
       if (!p.osc[o].legacy_adsr) continue;
       level_mode_[o][o] = ui::LevelMode::Up;
+      level_range_target_[o][o] = {};
       level_target_[o][o] = p.osc[o].enabled && p.osc[o].env_enabled ? 1.0 : 0.0;
     }
     for (int j = 0; j < ui::kModSources; ++j) level_only_[j] = level[j] && !other[j];
@@ -1543,13 +1927,32 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     return mod_age_ / sr * bpm_ / 60.0 / loop_beats;
   }
 
+  // The most recently pressed freezer wins; releasing it falls back to a key still held.
+  void select_held_freezer(const Patch& preset) {
+    freeze_held_note_ = -1;
+    std::uint64_t latest = 0;
+    for (const auto& key : preset.freezes) {
+      if (!zaagbaker::ui::freeze_note_assignable(preset, key.note)) continue;
+      const auto order = freeze_press_order_[key.note];
+      if (order <= latest) continue;
+      latest = order;
+      freeze_held_note_ = key.note;
+      freeze_active_beat_ = key.beat;
+    }
+    control_counter_ = 0;
+  }
+
   // An envelope as an oscillator level hears it, sample by sample: its position is the musical
   // time since the note started. A looping one wraps every `beats`, and near a wrap its
   // contribution is faded over min(10 % of the loop, 3 ms) with a raised cosine; otherwise it
   // runs once and holds. `position` receives where in the envelope it is.
   double note_envelope(const zaagbaker::EnvData& e, int mode, double sr, double& position) const {
-    if (freeze_held_note_ >= 0) {
+    if (freeze_held_note_ >= 0 || freeze_frozen_audition_) {
       position = zaagbaker::ui::freeze_envelope_position(freeze_active_beat_, e.beats, mode);
+      return shape_eval(e.pts, e.points, position);
+    }
+    if (override_active_) {
+      position = zaagbaker::ui::envelope_override_position(override_beat_, e.beats, mode);
       return shape_eval(e.pts, e.points, position);
     }
     double ph = mode == 2 ? std::max(0.0, env_clock_ - macro_beat_start_) /
@@ -1582,10 +1985,15 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       if (preset.pitch.adsr) {
         const double env = v.pitch_adsr.next(preset.pitch.attack_ms, 0.0, preset.pitch.decay_ms,
                                              preset.pitch.sustain, sr);
-        pitch_semis = preset.pitch.depth * env;
+        pitch_semis = preset.pitch.depth *
+                      (override_active_ ? adsr_at(override_beat_ * seconds_per_beat * 1000.0, preset.pitch.attack_ms, 0.0,
+                                                  preset.pitch.decay_ms, preset.pitch.sustain)
+                                        : env);
       } else {
         double x = age_seconds / (std::max(0.001, static_cast<double>(preset.pitch.beats)) * seconds_per_beat);
         if (preset.pitch.loop) x -= std::floor(x);
+        if (override_active_)
+          x = zaagbaker::ui::envelope_override_position(override_beat_, preset.pitch.beats, preset.pitch.loop ? 3 : 1);
         const double y = shape_eval(preset.pitch.pts, preset.pitch.points, x);
         pitch_semis = (y - 0.5) * 2.0 * preset.pitch.depth;
       }
@@ -1606,6 +2014,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
         const auto& so = preset.osc[o];
         lvl_s_[o] = so.enabled ? so.level : 0.0;
         std::copy(std::begin(level_target_[o]), std::end(level_target_[o]), level_s_[o]);
+        std::copy(std::begin(level_range_target_[o]), std::end(level_range_target_[o]), level_range_s_[o]);
         pos_s_[o] = so.position;
         blend_s_[o] = so.blend;
       }
@@ -1617,6 +2026,8 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     // musical clock, and the amplitude is faded to zero over 0.5 ms around each beat.
     const double beat_clock = (env_ppq_valid_ ? env_ppq_at_note_ : 0.0) + v.age / sr * bpm_ / 60.0;
     const double beat_frac = std::max(0.0, beat_clock - std::floor(beat_clock + 1e-8));
+    // Under the envelope override there is no beat to restart on: the phases run on, and restart
+    // when the fader crosses a beat line.
     double sum = 0.0;
     for (int i = 0; i < std::min(preset.osc_count, kOscs); ++i) {
       const int o = preset.osc_order[i];
@@ -1626,14 +2037,22 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       const bool beat_sync = osc.retrigger_mode == 2 && osc.phase_sync;
       double beat_fade = 1.0;
       if (beat_sync) {
-        const double edge = std::min(1.0 - beat_frac, beat_frac) * 60.0 / bpm_;
+        const double edge = override_active_ ? std::abs(v.restart_age) / sr
+                                             : std::min(1.0 - beat_frac, beat_frac) * 60.0 / bpm_;
         if (edge < 0.0005) beat_fade = 0.5 - 0.5 * std::cos(3.14159265358979323846 * edge / 0.0005);
       }
 
       double adsr = 1.0;
       if (osc.legacy_adsr && osc.env_enabled)
         adsr = v.osc_adsr[o].next(osc.attack_ms, osc.hold_ms, osc.decay_ms, osc.sustain, sr);
-      if (sync_env_[o] >= 0) {
+      if (override_active_ && osc.legacy_adsr && osc.env_enabled)
+        adsr = adsr_at(override_beat_ * seconds_per_beat * 1000.0, osc.attack_ms, osc.hold_ms, osc.decay_ms, osc.sustain);
+      if (sync_env_[o] >= 0 && override_active_) {
+        const double beats = std::max(0.001, static_cast<double>(preset.env[sync_env_[o]].beats));
+        if (osc.phase_sync && osc.retrigger_mode == 0 && v.restart_age == 0)
+          v.phase[o] = osc.phase_deg / 360.0 - std::floor(osc.phase_deg / 360.0);
+        v.env_cycle[o] = -1.0;  // no restart left over when the override lets go
+      } else if (sync_env_[o] >= 0) {
         // Phase sync in retrigger mode 0: each time the envelope enters a new loop cycle the
         // oscillator restarts at its start phase.
         const double cycle = std::floor(note_phase(preset.env[sync_env_[o]], sr) + 1e-8);
@@ -1644,14 +2063,19 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       }
       const double gain = level_gain(o, preset, sr, adsr);
 
+      // Pitch bend and note tuning are performance data, not patch settings: they move every
+      // oscillator equally and are added on top of its own octave, semitone and fine tuning.
       const double semis = osc.octave * 12.0 + osc.semi + osc.fine / 100.0 +
                            osc_mod_[o][zaagbaker::ui::OscOctave] * 36.0 +
                            osc_mod_[o][zaagbaker::ui::OscSemitone] * 12.0 +
-                           osc_mod_[o][zaagbaker::ui::OscFine] + (osc.pitch_env ? pitch_semis : 0.0);
+                           osc_mod_[o][zaagbaker::ui::OscFine] + (osc.pitch_env ? pitch_semis : 0.0) +
+                           pitch_bend_semis_ + v.tuning_semis;
       const double hz = base_hz * std::pow(2.0, semis / 12.0);
-      if (beat_sync) {
+      if (beat_sync && !override_active_) {
         const double p0 = osc.phase_deg / 360.0;
         v.phase[o] = hz * beat_frac * 60.0 / bpm_ + p0;
+      } else if (beat_sync && v.restart_age == 0) {
+        v.phase[o] = osc.phase_deg / 360.0;
       } else {
         v.phase[o] += hz / sr;
       }
@@ -1681,6 +2105,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
       sum += sample * lvl_s_[o] * gate_ramp_ * gain * beat_fade;
     }
     v.age += 1.0;
+    if (v.restart_age < (1 << 30)) ++v.restart_age;
     return sum * v.velocity;
   }
 
@@ -1699,7 +2124,9 @@ class ZaagBakerSynth final : public SingleComponentEffect {
           preset.macro[env] || !preset.env[env].enabled) continue;
       double pos = 0.0;
       const double value = note_envelope(preset.env[env], zaagbaker::ui::mod_playback_mode(preset, env), sr, pos);
-      target_mod[param] += (route.centered ? value - 0.5 : value) * route.amount;
+      const double bent = route.curve == 0.0f ? value
+                                              : std::pow(std::clamp(value, 0.0, 1.0), std::exp2(route.curve * 2.0));
+      target_mod[param] += (route.centered ? bent - 0.5 : bent) * route.amount + route.lo;
     }
     for (int k = 1; k < zaagbaker::ui::kOscTargets; ++k)
       osc_mod_[o][k] += smooth_k_ * (target_mod[k] - osc_mod_[o][k]);
@@ -1707,8 +2134,16 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     // 5 ms one-pole, per sample.
     const double level = std::clamp(osc.level + target_mod[zaagbaker::ui::OscLevel], 0.0, 1.0);
     lvl_s_[o] += smooth_k_ * ((osc.enabled ? level : 0.0) - lvl_s_[o]);
-    for (int j = 0; j < zaagbaker::ui::kModSources; ++j)
+    for (int j = 0; j < zaagbaker::ui::kModSources; ++j) {
       level_s_[o][j] += smooth_k_ * (level_target_[o][j] - level_s_[o][j]);
+      auto& s = level_range_s_[o][j];
+      const auto& target = level_range_target_[o][j];
+      if (s.active() || target.active()) {
+        s.a += smooth_k_ * (target.a - s.a);
+        s.b += smooth_k_ * (target.b - s.b);
+        if (!target.active() && std::abs(s.a) + std::abs(s.b) < 1e-8) s = {};
+      }
+    }
     pos_s_[o] += smooth_k_ * (osc.position - pos_s_[o]);
     blend_s_[o] += smooth_k_ * (osc.blend - blend_s_[o]);
     return osc.enabled || lvl_s_[o] >= 1e-7;
@@ -1721,14 +2156,17 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     double gain = 1.0;
     for (int j = 0; j < zaagbaker::ui::kModSources; ++j) {
       const double depth = level_s_[o][j];
-      if (depth == 0.0) continue;
+      const auto& range = level_range_s_[o][j];
+      if (depth == 0.0 && !range.active()) continue;
       double position = 0.0;
       if (j == o && osc.legacy_adsr)
         gain *= (1.0 - depth) + depth * adsr;
       // A switched-off envelope reads full while its depth glides away.
-      else if (preset.env[j].enabled)
-        gain *= zaagbaker::ui::level_factor(level_mode_[o][j], depth,
-                    note_envelope(preset.env[j], zaagbaker::ui::mod_playback_mode(preset, j), sr, position));
+      else if (preset.env[j].enabled) {
+        const double env = note_envelope(preset.env[j], zaagbaker::ui::mod_playback_mode(preset, j), sr, position);
+        const double legacy = zaagbaker::ui::level_factor(level_mode_[o][j], depth, env);
+        gain *= range.active() ? legacy + std::lerp(range.a, range.b, std::clamp(env, 0.0, 1.0)) : legacy;
+      }
       else
         gain *= (1.0 - depth) + depth;
     }
@@ -1738,7 +2176,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   // The synth is monophonic with last-note priority ("MONO / LAST NOTE"). A new note
   // reuses the single voice and restarts its envelopes. Oscillator phase restarts only in
   // SYNC mode (phaseSync); in FREE mode it keeps running between notes.
-  void note_on(int pitch, float velocity, int event_offset) {
+  void note_on(int pitch, float velocity, int event_offset, double tuning_cents = 0.0) {
     // On every note, legato or not: the note joins the held-note table (with an order stamp), becomes the current
     // note, the gate opens, the clock is set (see below), the gate ramp restarts at 0, every
     // oscillator phase goes back to its start phase, and the smoothed values snap to their targets.
@@ -1748,6 +2186,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     live_.key_down[pitch].store(true, std::memory_order_relaxed);
     held_stamp_[pitch] = ++held_counter_;
     held_vel_[pitch] = velocity;
+    held_tuning_[pitch] = static_cast<float>(tuning_cents);
     Voice& v = voices_[0];
     double previous_phase[kOscs];
     std::copy(std::begin(v.phase), std::end(v.phase), previous_phase);
@@ -1758,6 +2197,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     v.gate = true;
     v.pitch = pitch;
     v.velocity = std::clamp(static_cast<double>(velocity), 0.0, 1.0);
+    v.tuning_semis = tuning_cents / 100.0;
     for (int o = 0; o < kOscs; ++o) {
       const double p0 = p.osc[o].phase_deg / 360.0;
       v.phase[o] = had_voice && !p.osc[o].phase_sync ? previous_phase[o] : p0 - std::floor(p0);
@@ -1766,6 +2206,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     v.pitch_adsr.gate_on();
     gate_ramp_ = 0.0;
     smooth_init_ = false;
+    override_was_ = false;
     // Modulation envelopes retrigger on every note. The clock restarts at the note-on, and with a
     // playing host it is measured from the host position of this note.
     env_clock_ = 0.0;
@@ -1804,6 +2245,7 @@ class ZaagBakerSynth final : public SingleComponentEffect {
     if (best >= 0) {
       v.pitch = best;
       v.velocity = std::clamp(static_cast<double>(held_vel_[best]), 0.0, 1.0);
+      v.tuning_semis = held_tuning_[best] / 100.0;
       return;
     }
     v.gate = false;
@@ -1814,10 +2256,12 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   bool held_[128] = {};
   unsigned long long held_stamp_[128] = {};
   float held_vel_[128] = {};
+  float held_tuning_[128] = {};  // each held note's tuning, in cents
   unsigned long long held_counter_ = 0;
 
   Voice voices_[kVoices];
   bool voice_started_ = false;
+  int shown_note_ = -1;  // the note last published to the editor (LiveState::played_note)
   int preset_index_ = 0;
   int loaded_index_ = -1;  // the factory preset current_ was copied from
   // The patch being played; editor edits change this copy.
@@ -1845,14 +2289,28 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   double fallback_bpm_ = 120.0;
   double bpm_ = 120.0;
   double sample_rate_ = 48000.0;
+  // MIDI pitch bend, before the signal path and in semitones. `target` is the newest value; the
+  // smoothed one follows it per sample so block-rate automation does not step audibly.
+  double pitch_bend_target_ = 0.0, pitch_bend_semis_ = 0.0, pitch_bend_smooth_ = 1.0 - std::exp(-1.0 / 48.0);
   zaagbaker::rack::Chain chain_;  // the signal path
   bool idle_flushed_ = false;
   std::atomic<float> master_pitch_st_{0.0f};  // the master pitch, after the path
   std::atomic<bool> key_pitch_enabled_{true};
+  std::atomic<bool> key_legato_{false};  // glide only between overlapping notes
   std::atomic<int> pitch_algorithm_{0};
   std::array<std::atomic<float>, zaagbaker::ui::kMasterPitchSettings> master_pitch_settings_{40.0f, 1.0f, 0.0f, 0.0f};
   std::atomic<int> rack_pitch_modules_{0}, unit_latency_{4096}, rack_unit_latency_{4096};
   zaagbaker::rack::KeyPitch key_pitch_;
+  int last_mapped_note_ = -1;
+  std::atomic<float> key_glide_ms_{0.0f};
+  zaagbaker::rack::PitchGlide pitch_glide_;
+  // The per-block values the audio path uses; the live state holds the host parameters.
+  bool override_active_ = false;
+  bool override_restart_ = false;    // a smooth crossing of a beat line: restart this sample
+  bool override_restart_on_ = false; // the checkbox: whether crossings restart the oscillators
+  bool override_was_ = false;        // the override was on in the last block
+  double override_prev_beat_ = 0.0;  // the fader's position in the last block
+  double override_beat_ = 0.0;
 
   // Samplers.
   static constexpr double kNoBeat = 1e18;
@@ -1865,7 +2323,20 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   double since_beat_ = kNoBeat;  // samples since the last beat
   std::size_t path_hold_ = 0;    // samples the path stays awake for a sample in it
   std::vector<double> direct_delay_[2];
+  std::vector<double> baked_delay_[2];  // shares direct_delay_'s size and position
   std::size_t direct_at_ = 0;
+
+  // Pitch baker.
+  bool render_only_ = false;  // an instance that renders for the baker
+  zaagbaker::ui::PitchBaker baker_;
+  zaagbaker::dsp::BakePlayer bake_player_;
+  const zaagbaker::dsp::BakeAudio* bake_audio_ = nullptr;  // for this block
+  bool bake_consumed_[128] = {};
+  int bake_key_ = -1;
+  uint64_t bake_epoch_ = 0;
+  bool bake_dirty_ = true, bake_wanted_ = false;
+  zaagbaker::ui::BakeBlock bake_block_;  // the keys last asked for
+  double bake_rate_ = 0.0, bake_bpm_ = 0.0;
 
     // Modulation. The envelopes
   // feed a route list; the output array is indexed by target id.
@@ -1876,6 +2347,13 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   double lvl_s_[kOscs] = {}, pos_s_[kOscs] = {}, blend_s_[kOscs] = {};
   // Each envelope's depth on each oscillator's level: where it is going and where it is.
   double level_target_[kOscs][zaagbaker::ui::kModSources] = {}, level_s_[kOscs][zaagbaker::ui::kModSources] = {};
+  // Custom endpoints glide independently, as deviations from unity. During conversion from a
+  // legacy route, its old depth fades out as the custom endpoints fade in.
+  struct LevelRange {
+    double a = 0, b = 0;
+    bool active() const { return a != 0.0 || b != 0.0; }
+  };
+  LevelRange level_range_target_[kOscs][zaagbaker::ui::kModSources]{}, level_range_s_[kOscs][zaagbaker::ui::kModSources]{};
   double osc_mod_[kOscs][zaagbaker::ui::kOscTargets] = {};
   double macro_osc_[kOscs][zaagbaker::ui::kOscTargets] = {};
   double macro_beat_start_ = 0.0;
@@ -1889,8 +2367,11 @@ class ZaagBakerSynth final : public SingleComponentEffect {
   double env_clock_ = 0.0;                   // modulation envelope clock, in beats
   int freeze_held_note_ = -1;
   int freeze_setup_mode_ = 0, freeze_audition_note_ = -1, freeze_audition_mode_ = -1;
+  bool freeze_frozen_audition_ = false;  // FROZEN audition: hold the duty-cycle value with no key
   bool freeze_setup_consumed_[128] = {};
   bool freeze_runtime_consumed_[128] = {};
+  std::array<std::uint64_t, 128> freeze_press_order_{};
+  std::uint64_t freeze_press_serial_ = 0;
   float freeze_active_beat_ = 0;
   double freeze_audition_beats_ = 0;
   double env_start_[zaagbaker::ui::kModSources] = {};  // start of each one-shot envelope, in beats
@@ -1908,11 +2389,11 @@ class ZaagBakerSynth final : public SingleComponentEffect {
 // Each build has its own class ID, so a host never mixes the instrument up with the effects.
 #ifdef ZAAGBAKER_EFFECTS
 static const FUID kZaagBakerUid(0x5A41A6E2, 0x2C4B4D11, 0x9E7F3B22, 0x0A5C6D89);
-#define ZAAGBAKER_CLASS_NAME "ZAAGBAKER FX Linux"
+#define ZAAGBAKER_CLASS_NAME "ZAAGBAKER FX"
 #define ZAAGBAKER_PLUGIN_TYPE PlugType::kFx
 #else
 static const FUID kZaagBakerUid(0x5A41A6E1, 0x2C4B4D10, 0x9E7F3B21, 0x0A5C6D88);
-#define ZAAGBAKER_CLASS_NAME "ZAAGBAKER Linux"
+#define ZAAGBAKER_CLASS_NAME "ZAAGBAKER"
 #define ZAAGBAKER_PLUGIN_TYPE PlugType::kInstrumentSynth
 #endif
 

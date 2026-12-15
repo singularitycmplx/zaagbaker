@@ -30,7 +30,20 @@ std::string hertz(double f) { return f < 1000.0 ? format("%.0f Hz", f) : format(
 std::vector<Point> band_glyph(int type) {
   switch (type) {
     case 2: return {{0, .8}, {.3, .75}, {.45, .15}, {.55, .15}, {.7, .75}, {1, .8}};
-    case 6: return {{0, .8}, {.2, .75}, {.32, .22}, {.68, .22}, {.8, .75}, {1, .8}};
+    case 6: {
+      // Five narrow peaks, as MULTI PEAK draws them.
+      std::vector<Point> five = {{0, .84}};
+      for (int k = 0; k < 5; ++k) {
+        const double c = .1 + .2 * k;
+        five.push_back({c - .055, .80});
+        five.push_back({c - .030, .50});
+        five.push_back({c, .26});
+        five.push_back({c + .030, .50});
+        five.push_back({c + .055, .80});
+      }
+      five.push_back({1, .84});
+      return five;
+    }
     case 8: return {{0, .85}, {.2, .55}, {.28, .7}, {.38, .3}, {.45, .55}, {.5, .05}, {.55, .55}, {.62, .3}, {.72, .7}, {.8, .55}, {1, .85}};
     case 1: return {{0, .2}, {.3, .22}, {.6, .78}, {1, .8}};
     case 4: return {{0, .8}, {.4, .78}, {.7, .22}, {1, .2}};
@@ -66,7 +79,8 @@ double band_response(const BandData& b, double f, double sr) {
     const std::complex<double> h = (1.0 - m) + m * (1.0 - fb) / (1.0 - fb * z);
     return 20.0 * std::log10(std::max(std::abs(h), 1e-30));
   }
-  const dsp::BandDesign d = dsp::design_band(b.type, b.freq, b.gain_db, b.q, b.slope, b.spread, sr);
+  const dsp::BandDesign d = dsp::design_band(b.type, b.freq, b.gain_db, b.q, b.slope, b.spread, sr, b.peaks, b.spread_mode,
+                                 b.spread_dir);
   return d.count ? dsp::detail::response_db(d.s, d.count, f, sr) : 0.0;
 }
 
@@ -171,6 +185,17 @@ void EqEditor::remove(int i) {
   }
 }
 
+int EqEditor::multi_peak_band() const {
+  if (focus_ < 0 || focus_ >= kEqBands || !band(focus_).enabled || band(focus_).type != 6) return -1;
+  return focus_;
+}
+
+bool EqEditor::press(const MouseEvent& e) {
+  const int picked = pick(e.x, e.y);
+  if (picked >= 0) focus_ = picked;
+  return PointEditor::press(e);
+}
+
 void EqEditor::link_targets(std::vector<LinkTarget>& out) const {
   const std::string name = module_short_name(model_.preset().rack, uid_);
   for (int i = 0; i < kEqBands; ++i) {
@@ -208,6 +233,20 @@ std::vector<MenuItem> EqEditor::type_items(int i) {
       put(i, b);
     };
     items.push_back(item);
+  }
+  // A band an envelope or macro moves can open its link inspector from here too.
+  if (band_routed(model_.preset(), uid_, i)) {
+    MenuItem link;
+    link.label = "Edit Modulation Link";
+    link.separator = !items.empty();
+    const Point at = position(i);
+    link.action = [this, i, at] {
+      const int first = band_target(module(), i);
+      if (first < 0) return;
+      model_.open_link_inspector(module_short_name(model_.preset().rack, uid_) + " " + std::to_string(i + 1),
+                                 {first, first + 1, first + 2}, at.x, at.y);
+    };
+    items.push_back(std::move(link));
   }
   return items;
 }
@@ -254,6 +293,8 @@ PointEditor::Readout EqEditor::describe(int i) const {
     r.hint = "scroll: Q   shift: slope   right-click: type";
   } else if (band_has_spread(b.type)) {
     r.detail += format("   SPREAD %.2f", b.spread);
+    if (b.type == 6)
+      r.detail += format("   %d PEAKS   %s", b.peaks, kSpreadModeNames[std::clamp(b.spread_mode, 0, dsp::kSpreadModeCount - 1)]);
     r.hint = "scroll: Q   shift: spread   right-click: type";
   }
   return r;
@@ -283,7 +324,7 @@ void EqEditor::decorate(const Painter& p) const {
 void EqEditor::paint_spectrum(const Painter& p) const {
   constexpr double kTop = -8.0, kFloor = -56.0;
   const Axes a = axes();
-  const SpectrumAnalyser& an = model_.spectrum();
+  const SpectrumAnalyser& an = model_.spectrum(uid_);
   const int cols = std::max(1, static_cast<int>(a.w * p.r.scale()));
   const int rows = std::max(2, static_cast<int>(a.h * p.r.scale()));
   std::vector<double> level(cols, 0.0);
@@ -326,58 +367,91 @@ void EqEditor::paint_spectrum(const Painter& p) const {
 }
 
 namespace {
-constexpr int kCurveSteps = 240;
+constexpr int kCurveSteps = 1024;
 }
 
-// Adds a band's response (dB) at each step across the plot.
-void EqEditor::add_response(const BandData& b, std::vector<double>& db) const {
+// A dense log grid plus a point on every bare peak, so a narrow resonance is never cut short
+// by landing between two samples.
+std::vector<double> EqEditor::sample_frequencies() const {
+  std::vector<double> freqs;
+  freqs.reserve(kCurveSteps + 1 + kEqBands * 16);
+  for (int i = 0; i <= kCurveSteps; ++i) freqs.push_back(20.0 * std::pow(1000.0, i / double(kCurveSteps)));
+  const auto add = [&](double hz) {
+    if (hz > kMinFreq && hz < kMaxFreq) freqs.push_back(hz);
+  };
+  for (const BandData& b : module().eq.band) {
+    if (!b.enabled) continue;
+    add(b.freq);
+    if (b.type == 6) {
+      const int peaks = std::clamp(b.peaks, dsp::kMultiPeakMin, dsp::kMultiPeakMax);
+      const int span = peaks - 1;
+      const double reach = b.spread_dir == dsp::kSpreadDirCentered ? span * 0.5 : static_cast<double>(span);
+      for (int i = 0; i < peaks; ++i) {
+        const double octaves =
+            dsp::detail::multi_peak_shape(dsp::detail::multi_peak_slot(i, peaks, b.spread_dir), b.spread_mode) * reach *
+            b.spread;
+        add(b.freq * std::exp2(octaves));
+      }
+    } else if (b.type == 8) {
+      for (int n = -3; n <= 3; ++n) add(b.freq * std::exp2(n * b.spread / 2.0));
+    }
+  }
+  std::sort(freqs.begin(), freqs.end());
+  freqs.erase(std::unique(freqs.begin(), freqs.end()), freqs.end());
+  return freqs;
+}
+
+// Adds a band's response (dB) at each sampled frequency.
+void EqEditor::add_response(const BandData& b, const std::vector<double>& freqs, std::vector<double>& db) const {
   if (!b.enabled) return;
   const double sr = model_.sample_rate();
-  auto frequency = [](int i) { return 20.0 * std::pow(1000.0, i / double(kCurveSteps)); };
   if (b.type == 7) {
-    for (int i = 0; i <= kCurveSteps; ++i) db[i] += band_response(b, frequency(i), sr);
+    for (std::size_t i = 0; i < freqs.size(); ++i) db[i] += band_response(b, freqs[i], sr);
     return;
   }
-  const dsp::BandDesign d = dsp::design_band(b.type, b.freq, b.gain_db, b.q, b.slope, b.spread, sr);
+  const dsp::BandDesign d = dsp::design_band(b.type, b.freq, b.gain_db, b.q, b.slope, b.spread, sr, b.peaks, b.spread_mode,
+                                             b.spread_dir);
   if (!d.count) return;
-  for (int i = 0; i <= kCurveSteps; ++i) db[i] += dsp::detail::response_db(d.s, d.count, frequency(i), sr);
+  for (std::size_t i = 0; i < freqs.size(); ++i) db[i] += dsp::detail::response_db(d.s, d.count, freqs[i], sr);
 }
 
-std::vector<Point> EqEditor::to_points(const std::vector<double>& db) const {
+std::vector<Point> EqEditor::to_points(const std::vector<double>& freqs, const std::vector<double>& db) const {
   const Axes a = axes();
-  std::vector<Point> pts(db.size());
-  for (int i = 0; i <= kCurveSteps; ++i)
-    pts[i] = {a.x + a.w * i / kCurveSteps, a.fy(std::clamp<double>(db[i], kMinGain, kMaxGain))};
+  std::vector<Point> pts(freqs.size());
+  for (std::size_t i = 0; i < freqs.size(); ++i)
+    pts[i] = {a.fx(freqs[i]), a.fy(std::clamp<double>(db[i], kMinGain, kMaxGain))};
   return pts;
 }
 
 std::vector<Point> EqEditor::curve_points(const BandData* bands, int count) const {
-  std::vector<double> db(kCurveSteps + 1, 0.0);
-  for (int b = 0; b < count; ++b) add_response(bands[b], db);
-  return to_points(db);
+  const std::vector<double> freqs = sample_frequencies();
+  std::vector<double> db(freqs.size(), 0.0);
+  for (int b = 0; b < count; ++b) add_response(bands[b], freqs, db);
+  return to_points(freqs, db);
 }
 
 std::vector<Point> EqEditor::modulated_curve(const std::vector<Ghost>& moving, Still& rest) const {
   const BandData* bands = module().eq.band;
+  const std::vector<double> freqs = sample_frequencies();
   std::vector<bool> moves(kEqBands, false);
   for (const Ghost& g : moving) moves[g.band] = true;
   // Only the moving bands are worked out every frame; the sum of the others is kept.
   Hash key;
-  key.add(model_.sample_rate());
+  key.add(model_.sample_rate()).add(freqs.size());
   for (int i = 0; i < kEqBands; ++i) {
     const BandData& b = bands[i];
     key.add(moves[i] ? true : false).add(b.enabled).add(b.type).add(b.freq).add(b.gain_db).add(b.q).add(b.slope)
-        .add(b.spread).add(b.comb_fb).add(b.comb_mix);
+        .add(b.spread).add(b.comb_fb).add(b.comb_mix).add(b.peaks).add(b.spread_mode).add(b.spread_dir);
   }
-  if (rest.db.empty() || rest.key != key.value()) {
-    rest.db.assign(kCurveSteps + 1, 0.0);
+  if (rest.db.empty() || rest.db.size() != freqs.size() || rest.key != key.value()) {
+    rest.db.assign(freqs.size(), 0.0);
     rest.key = key.value();
     for (int i = 0; i < kEqBands; ++i)
-      if (!moves[i]) add_response(bands[i], rest.db);
+      if (!moves[i]) add_response(bands[i], freqs, rest.db);
   }
   std::vector<double> db = rest.db;
-  for (const Ghost& g : moving) add_response(g.now, db);
-  return to_points(db);
+  for (const Ghost& g : moving) add_response(g.now, freqs, db);
+  return to_points(freqs, db);
 }
 
 void EqEditor::paint(const Painter& p) {
@@ -393,7 +467,8 @@ void EqEditor::paint(const Painter& p) {
   content.add(side).add(on).add(model_.sample_rate());
   for (int i = 0; i < count; ++i)
     content.add(bands[i].enabled).add(bands[i].type).add(bands[i].freq).add(bands[i].gain_db).add(bands[i].q)
-        .add(bands[i].slope).add(bands[i].spread).add(bands[i].comb_fb).add(bands[i].comb_mix);
+        .add(bands[i].slope).add(bands[i].spread).add(bands[i].comb_fb).add(bands[i].comb_mix)
+        .add(bands[i].peaks).add(bands[i].spread_mode).add(bands[i].spread_dir);
 
   // Behind the curve: a white line showing the response as modulation has it right now.
   const Color white = t.light ? t.text : kWhite;
@@ -451,7 +526,7 @@ void EqEditor::paint(const Painter& p) {
 
 void EqEditor::hash(Hash& h) const {
   PointEditor::hash(h);
-  h.add(uid_);
+  h.add(uid_).add(multi_peak_band());
 }
 
 void EqEditor::live_hash(Hash& h) const {
@@ -460,7 +535,7 @@ void EqEditor::live_hash(Hash& h) const {
   h.add(uid_);
   // The spectrum in quarter dB; below the display's floor it all looks the same.
   for (int k = 0; k < SpectrumAnalyser::kPoints; ++k)
-    h.add(static_cast<int>(std::max(model_.spectrum().db(k), -56.0) * 4.0));
+    h.add(static_cast<int>(std::max(model_.spectrum(uid_).db(k), -56.0) * 4.0));
 }
 
 // ---- Envelope ----

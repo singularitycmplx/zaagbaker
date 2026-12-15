@@ -39,6 +39,14 @@ class PitchShifter {
     unity_ = -1.0;
   }
 
+  // Jumps to a new shift at once, without the usual smoothing. Used when key tracking changes
+  // with no glide: the note itself is discrete, so the pitch must be too.
+  void snap(double semitones) {
+    const double clamped = std::clamp(semitones, -48.0, 48.0);
+    ratio_ = std::pow(2.0, clamped / 12.0);
+    unity_ = clamped == 0.0 ? 1.0 : 0.0;
+  }
+
   // The delay in whole samples that the output has at unity (0 semitones) for a grain.
   // Reported as the plugin's latency, so the host can compensate for it.
   static int latency_samples(double grain_ms, double sr) {

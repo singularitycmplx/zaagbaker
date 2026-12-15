@@ -162,6 +162,12 @@ void Knob::paint(const Painter& p) {
                            {cx + 0.88 * cap * std::cos(angle), cy + 0.88 * cap * std::sin(angle)}};
     p.r.polyline(line, 2, enabled ? p.t.text : p.t.text_dim, 2.6);
   }
+  // A setting a link or macro drives: tinted inside and outlined, whether or not a note is on.
+  const bool is_linked = enabled && linked && linked();
+  if (is_linked) {
+    p.r.circle(cx, cy, rad * 0.9, colour.with(0.20));
+    p.r.arc(cx, cy, rad + 2.0, 0, 2 * M_PI, colour.with(0.72), 1.6);
+  }
   double now = 0.0;
   if (modulated && modulated(&now)) {
     const double end = kKnobStart + (kKnobEnd - kKnobStart) * std::clamp(now, 0.0, 1.0);
@@ -172,25 +178,28 @@ void Knob::paint(const Painter& p) {
   }
   if (enabled && (glow_ > 0.002 || pressed_))
     p.r.arc(cx, cy, rad * 0.68 + 1.5, 0, 2 * M_PI, p.t.primary.with(pressed_ ? 0.9 : 0.55 * glow_), 1.4);
-  if (label_above) p.label(cx, cy - rad - 5, name, 9, p.t.text_dim, true, Align::Center);
-  else p.label(cx, cy + rad + 12, name, 9, p.t.text_dim, true, Align::Center);
+  const Color name_ink = is_linked ? mix(p.t.text_dim, colour, 0.50) : p.t.text_dim;
+  const Color value_ink = !enabled ? p.t.text_dim : (is_linked ? mix(p.t.text, colour, 0.30) : p.t.text);
+  if (label_above) p.label(cx, cy - rad - 5, name, 9, name_ink, true, Align::Center);
+  else p.label(cx, cy + rad + 12, name, 9, name_ink, true, Align::Center);
   if (hover_value_overlay || pressed_value_overlay) {
     if (pressed_ || (hover_value_overlay && hovered_)) {
       const double w = pill_width();
       const Rect box{cx - w / 2, cy - 8.5, w, 17};
       p.pill(box);
-      p.label(cx, box.y + 12.3, value(), 10.5, enabled ? p.t.text : p.t.text_dim, false, Align::Center);
+      p.label(cx, box.y + 12.3, value(), 10.5, value_ink, false, Align::Center);
     }
     return;
   }
   const double w = pill_width();
   const Rect box{cx - w / 2, cy + rad + 17, w, 17};
   p.pill(box);
-  p.label(cx, box.y + 12.3, value(), 10.5, enabled ? p.t.text : p.t.text_dim, false, Align::Center);
+  p.label(cx, box.y + 12.3, value(), 10.5, value_ink, false, Align::Center);
 }
 
 void Knob::hash(Hash& h) const {
-  h.add(norm()).add(value()).add(hovered_).add(pressed_).add(static_cast<int>(shown_ * 4096.0)).add(static_cast<int>(glow_ * 512.0));
+  h.add(norm()).add(value()).add(hovered_).add(pressed_).add(static_cast<int>(shown_ * 4096.0)).add(static_cast<int>(glow_ * 512.0))
+      .add(linked ? linked() : false);
 }
 
 void Knob::live_hash(Hash& h) const {
@@ -245,6 +254,7 @@ void Slider::paint(const Painter& p) {
     p.r.fill({q.x, by, q.w, kBarHeight}, 3, p.t.well);
     p.r.fill({q.x, by, tx - q.x, kBarHeight}, 3, p.t.accent(accent));
   }
+  if (linked && linked()) p.r.fill({q.x, by, q.w, kBarHeight}, 3, p.t.accent(accent).with(0.16));
   std::snprintf(key, sizeof key, enabled ? "thumb/n" : "thumb/off%d", accent);
   const double tr = enabled ? kThumbRadius : kThumbRadius - 2;
   if (!p.sprite(key, tx - tr, cy - tr, kDotPad)) {
@@ -287,7 +297,7 @@ void Slider::live_rects(std::vector<Rect>& out) const {
 }
 
 void Slider::hash(Hash& h) const {
-  h.add(norm()).add(hovered_).add(pressed_).add(static_cast<int>(shown_ * 4096.0)).add(active());
+  h.add(norm()).add(hovered_).add(pressed_).add(static_cast<int>(shown_ * 4096.0)).add(active()).add(linked ? linked() : false);
   if (value) h.add(value());
 }
 

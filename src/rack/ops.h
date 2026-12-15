@@ -21,7 +21,7 @@ struct BandType {
   int id;
   const char* name;
 };
-inline constexpr BandType kBandTypes[] = {{2, "BELL"},       {6, "FLAT BELL"}, {8, "SPREAD BELL"},
+inline constexpr BandType kBandTypes[] = {{2, "BELL"},       {6, "MULTI PEAK"}, {8, "SPREAD BELL"},
                                           {1, "LOW SHELF"},  {4, "HIGH SHELF"}, {0, "LOW CUT"},
                                           {5, "HIGH CUT"},   {3, "NOTCH"},     {7, "COMB"}};
 inline const char* band_type_name(int id) {
@@ -33,6 +33,9 @@ inline const char* band_type_name(int id) {
 inline bool band_has_gain(int type) { return type == 1 || type == 2 || type == 4 || type == 6 || type == 8; }
 inline bool band_has_slope(int type) { return type == 0 || type == 2 || type == 5; }
 inline bool band_has_spread(int type) { return type == 6 || type == 8; }
+
+inline constexpr const char* kSpreadModeNames[dsp::kSpreadModeCount] = {"EXPONENTIAL", "LOGARITHMIC", "LINEAR"};
+inline constexpr const char* kSpreadDirNames[dsp::kSpreadDirCount] = {"UP", "DOWN", "CENTERED"};
 
 inline constexpr float kMinFreq = 20.0f, kMaxFreq = 20000.0f;
 inline constexpr float kMinGain = -36.0f, kMaxGain = 48.0f;  // the range the editor shows
@@ -68,6 +71,12 @@ inline void sanitize_band(BandData& b) {
   b.spread = std::clamp(finite_or(b.spread, 0.35f), -16.0f, 16.0f);
   b.comb_fb = std::clamp(finite_or(b.comb_fb, 0.6f), 0.0f, 1.0f);
   b.comb_mix = std::clamp(finite_or(b.comb_mix, 0.5f), 0.0f, 1.0f);
+  // Older files carried only the five-peak switch; it can only mean five when no count is set.
+  if (finite_or(b.extra_peaks, 0.0f) > 0.5f && b.peaks == 3) b.peaks = 5;
+  b.extra_peaks = 0.0f;
+  b.peaks = std::clamp(b.peaks, dsp::kMultiPeakMin, dsp::kMultiPeakMax);
+  b.spread_mode = std::clamp(b.spread_mode, 0, dsp::kSpreadModeCount - 1);
+  b.spread_dir = std::clamp(b.spread_dir, 0, dsp::kSpreadDirCount - 1);
 }
 
 // ---- Envelopes ----

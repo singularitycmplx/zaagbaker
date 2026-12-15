@@ -17,7 +17,7 @@ namespace {
 
 constexpr double kHeaderHeight = 60, kClassicHeaderHeight = 70;
 // The master pitch card shares the keyboard row.
-constexpr double kFooterKnobRadius = 16, kPitchCardWidth = 208;
+constexpr double kFooterKnobRadius = 16, kPitchCardWidth = 310;
 
 // This card follows the draggable column split, so paint its background at its live bounds.
 class PitchCard : public Component {
@@ -50,6 +50,32 @@ class KeyPitchCheckbox : public Component {
     p.label(x + 17, bounds_.y + bounds_.h / 2 + 3, "KEY TRACKING", 8.5, p.t.text, true);
   }
   void hash(Hash& h) const override { h.add(model_.key_mapped_pitch()); }
+ private:
+  EditorModel& model_;
+};
+
+// LEGATO: the key tracking glide only between overlapping notes.
+class LegatoCheckbox : public Component {
+ public:
+  explicit LegatoCheckbox(EditorModel& model) : model_(model) { id = "master.pitch.legato"; }
+  bool interactive() const override { return true; }
+  bool press(const MouseEvent& e) override {
+    if (e.button != MouseButton::Left) return false;
+    model_.set_key_legato(!model_.key_legato());
+    return true;
+  }
+  void paint(const Painter& p) override {
+    const bool on = model_.key_legato();
+    const double y = bounds_.y + (bounds_.h - 12) / 2;
+    const double x = bounds_.x + 4;
+    p.r.fill({x, y, 12, 12}, 2, on ? p.t.primary : p.t.text_dim);
+    if (on) {
+      const Point tick[] = {{x + 2.5, y + 6}, {x + 5, y + 9}, {x + 10, y + 3}};
+      p.r.polyline(tick, 3, p.t.on_primary, 1.5);
+    }
+    p.label(x + 17, bounds_.y + bounds_.h / 2 + 3, "LEGATO", 8.5, p.t.text, true);
+  }
+  void hash(Hash& h) const override { h.add(model_.key_legato()); }
  private:
   EditorModel& model_;
 };
@@ -107,7 +133,15 @@ void add_pitch_card(Component& root, EditorModel& m) {
   pitch.hover_value_overlay = true;
   pitch.value = [&m] { return format("%+.0f st", -kMasterPitchRange + 2.0 * kMasterPitchRange * m.effective_pitch()); };
   pitch.set = [&m](double n) { m.set_master_pitch(n); };
+  Knob& glide = card.add<Knob>();
+  glide.id = "footer.key_glide";
+  glide.name = "GLIDE";
+  glide.norm = [&m] { return m.key_glide(); };
+  glide.hover_value_overlay = true;
+  glide.value = [&m] { return format("%.0f ms", kMaxKeyGlideMs * m.key_glide()); };
+  glide.set = [&m](double n) { m.set_key_glide(n); };
   card.add<KeyPitchCheckbox>(m);
+  card.add<LegatoCheckbox>(m);
   auto& algorithm = card.add<Button>();
   algorithm.id = "master.pitch.algorithm";
   algorithm.label = [&m] { return m.pitch_algorithm() == 0 ? "GRANULAR" : m.pitch_algorithm() == 1 ? "VOCODER" : "ADVANCED"; };
@@ -133,9 +167,11 @@ void place_pitch_card(Component& root, const Rect& content) {
   const double card_y = content.y + content.h + kGutter - 3;
   root.find("master.pitch.card")->set_bounds({card_x, card_y, kPitchCardWidth, kPianoHeight + 6});
   static_cast<Knob*>(root.find("footer.master_pitch"))->place(card_x + 32, card_y + 32, kFooterKnobRadius);
-  root.find("master.pitch.mapping")->set_bounds({card_x + 66, card_y + 13, 100, 22});
-  root.find("master.pitch.algorithm")->set_bounds({card_x + 66, card_y + 43, 100, 24});
-  root.find("master.pitch.settings")->set_bounds({card_x + 180, card_y + 8, 20, 20});
+  static_cast<Knob*>(root.find("footer.key_glide"))->place(card_x + 88, card_y + 32, kFooterKnobRadius);
+  root.find("master.pitch.mapping")->set_bounds({card_x + 122, card_y + 13, 100, 22});
+  root.find("master.pitch.algorithm")->set_bounds({card_x + 122, card_y + 43, 100, 24});
+  root.find("master.pitch.legato")->set_bounds({card_x + 236, card_y + 13, 70, 22});
+  root.find("master.pitch.settings")->set_bounds({card_x + 236, card_y + 43, 20, 20});
 }
 
 // Places the two columns, their headings and the handle between them. Moving the handle only
@@ -147,7 +183,11 @@ void place_signal_columns(Component& root, EditorModel& m, const Rect& content) 
   auto below = [](const Rect& r) { return Rect{r.x, r.y + kColumnTitle, r.w, r.h - kColumnTitle}; };
   root.find("title.mods")->set_bounds({mods.x, mods.y, mods.w, kColumnTitle});
   root.find("title.path")->set_bounds({path.x, path.y, path.w, kColumnTitle});
-  root.find("scroll.mods")->set_bounds(below(mods));
+  root.find("scroll.mods")->set_bounds(
+      {mods.x, mods.y + kColumnTitle, mods.w,
+       mods.h - kColumnTitle - EnvelopeOverrideBar::kHeight - kGutter});
+  root.find("env.override")->set_bounds(
+      {mods.x, mods.y + mods.h - EnvelopeOverrideBar::kHeight, mods.w, EnvelopeOverrideBar::kHeight});
   if (kHasOscillatorPage && !m.classic()) {
     // Above the path's scroll: the add row, then the column below it.
     const double row = OscAddRow::kHeight;
@@ -165,6 +205,7 @@ void signal_page(Component& root, EditorModel& m, const Rect& content) {
   root.add<ColumnTitle>("MODULATORS").id = "title.mods";
   root.add<ColumnTitle>("SIGNAL PATH").id = "title.path";
   root.add<ModulatorColumn>(m);
+  root.add<EnvelopeOverrideBar>(m).id = "env.override";
   // The add-oscillator row stays above the scrolling path, outside its scroll.
   RackColumn& column = root.add<RackColumn>(m);
   if (kHasOscillatorPage && !m.classic()) root.add<OscAddRow>(m, column);
@@ -269,6 +310,10 @@ Knob& stereo_knob(Component& parent, EditorModel& m, const StereoSetting& s, dou
   k.name = s.name;
   const ModuleData* first = first_of(m.preset().rack, s.type);
   k.key = first ? target_key(first->uid, s.index) : -1;
+  k.linked = [&m, s] {
+    const ModuleData* d = first_of(m.preset().rack, s.type);
+    return d && links_to(m.preset(), target_key(d->uid, s.index));
+  };
   k.norm = [&m, s, info, range] {
     const ModuleData* d = first_of(m.preset().rack, s.type);
     return d ? (d->p[s.index] - info.min) / range : 0.0;

@@ -6,13 +6,16 @@
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <cairo-xlib.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
 #include <thread>
 
 #include "ui/zaagbaker_view.h"
+#include "ui/bake_export.h"
 #include "ui/storage.h"
+#include "ui/x11_file_drag.h"
 
 namespace zaagbaker::ui {
 using namespace Steinberg;
@@ -172,6 +175,7 @@ void ZaagBakerView::run() {
   const Atom clipboard = XInternAtom(dpy, "CLIPBOARD", False), utf8 = XInternAtom(dpy, "UTF8_STRING", False),
              targets = XInternAtom(dpy, "TARGETS", False), pasted = XInternAtom(dpy, "ZAAGBAKER_PASTE", False);
   std::string copied;  // what we put on the clipboard
+  X11FileDrag file_drag(dpy, window_);
   cairo_surface_t* surf = cairo_xlib_surface_create(dpy, window_, DefaultVisual(dpy, screen),
                                                     pixel_width(), pixel_height());
   cairo_t* win = cairo_create(surf);
@@ -183,6 +187,7 @@ void ZaagBakerView::run() {
     while (XPending(dpy)) {
       XEvent ev;
       XNextEvent(dpy, &ev);
+      if (file_drag.event(ev)) continue;
       switch (ev.type) {
         case ButtonPress: {
           const bool shift = ev.xbutton.state & ShiftMask, ctrl = ev.xbutton.state & ControlMask;
@@ -199,13 +204,38 @@ void ZaagBakerView::run() {
           break;
         }
         case MotionNotify:
-          if (ev.xmotion.state & (Button1Mask | Button3Mask))
+          if (file_drag.active()) {
+            file_drag.motion(ev.xmotion.x_root, ev.xmotion.y_root, ev.xmotion.time);
+          } else if (ev.xmotion.state & (Button1Mask | Button3Mask)) {
             handle_drag(ev.xmotion.x, ev.xmotion.y, ev.xmotion.state & ShiftMask, ev.xmotion.state & ControlMask);
-          else
+            if (drag_audio_) {
+              auto audio = std::move(drag_audio_);
+              const int pitch = std::exchange(drag_pitch_, -1), slot = std::exchange(drag_slot_, -1);
+              std::error_code ec;
+              const auto dir = config_dir() / "baked-exports";
+              std::filesystem::create_directories(dir, ec);
+              static constexpr const char* names[] = {"C", "Csharp", "D", "Dsharp", "E", "F", "Fsharp", "G", "Gsharp", "A", "Asharp", "B"};
+              std::string name = (dir / (std::string("ZAAGBAKER-") + names[pitch % 12] +
+                                   std::to_string(pitch / 12 - 1) + "-XXXXXX.wav")).string();
+              const int fd = ec ? -1 : mkstemps(name.data(), 4);
+              if (fd >= 0) close(fd);
+              if (fd < 0 || !write_bake_wav(name, *audio, slot)) {
+                if (fd >= 0) std::filesystem::remove(name, ec);
+                editor_.set_note("Could not write baked sample.");
+              } else if (!file_drag.start(name, ev.xmotion.time)) {
+                editor_.set_note("Could not start sample drag.");
+              } else {
+                handle_release(ev.xmotion.x, ev.xmotion.y, MouseButton::Left);
+                file_drag.motion(ev.xmotion.x_root, ev.xmotion.y_root, ev.xmotion.time);
+              }
+            }
+          } else
             handle_move(ev.xmotion.x, ev.xmotion.y);
           break;
         case ButtonRelease:
-          if (ev.xbutton.button == Button1 || ev.xbutton.button == Button3)
+          if (file_drag.active() && ev.xbutton.button == Button1)
+            file_drag.release(ev.xbutton.time);
+          else if (ev.xbutton.button == Button1 || ev.xbutton.button == Button3)
             handle_release(ev.xbutton.x, ev.xbutton.y,
                            ev.xbutton.button == Button1 ? MouseButton::Left : MouseButton::Right);
           break;
@@ -214,7 +244,8 @@ void ZaagBakerView::run() {
           break;
         case KeyPress: {
           const KeyEvent e = key_of(ev.xkey);
-          if (e.key == Key::Escape) handle_escape();
+          if (e.key == Key::Escape && file_drag.active()) file_drag.cancel();
+          else if (e.key == Key::Escape) handle_escape();
           else if (wants_text() && e.key == Key::Char && e.ctrl && (e.ch == 'v' || e.ch == 'V'))
             XConvertSelection(dpy, clipboard, utf8, pasted, window_, ev.xkey.time);
           else if (wants_text() && e.key != Key::Nothing) handle_key(e);
@@ -266,6 +297,7 @@ void ZaagBakerView::run() {
           break;
       }
     }
+    file_drag.tick();
     if (sync_geometry()) {
       XResizeWindow(dpy, window_, pixel_width(), pixel_height());
       cairo_xlib_surface_set_size(surf, pixel_width(), pixel_height());
@@ -316,6 +348,7 @@ void ZaagBakerView::run() {
     if (next < now) next = now;
     std::this_thread::sleep_until(next);
   }
+  file_drag.cancel();
   cairo_destroy(win);
   cairo_surface_destroy(surf);
   XFreeCursor(dpy, hand);

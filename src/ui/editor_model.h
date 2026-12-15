@@ -71,17 +71,30 @@ class EditorModel {
   virtual double master_pitch() const { return 0.5; }
   virtual void set_master_pitch(double) {}
   virtual double effective_pitch() const { return master_pitch(); }
+  // The key tracking portamento time, normalised over 0..kMaxKeyGlideMs.
+  virtual double key_glide() const { return 0.0; }
+  virtual void set_key_glide(double) {}
   // The octave-3 note most like the master output, or -1 (see NoteGuess). The piano shows it.
   virtual int suggested_note() const { return -1; }
   virtual double suggested_confidence() const { return 0.0; }  // 0..1, how sure the guess is
   virtual bool key_mapped_pitch() const { return true; }
   virtual void set_key_mapped_pitch(bool) {}
+  // Key tracking legato: the glide only between overlapping notes.
+  virtual bool key_legato() const { return false; }
+  virtual void set_key_legato(bool) {}
   virtual int pitch_algorithm() const { return 0; }
   virtual void set_pitch_algorithm(int) {}
   virtual float master_pitch_setting(int i) const { return kMasterSettingDefaults[i]; }
   virtual void set_master_pitch_setting(int, float) {}
   virtual void open_pitch_settings() {}
   virtual void close_pitch_settings() {}
+  // The envelope override: while on, every envelope's position comes from this beat (0..4).
+  virtual bool envelope_override() const { return false; }
+  virtual void set_envelope_override(bool) {}
+  virtual double envelope_override_beats() const { return 0.0; }
+  virtual void set_envelope_override_beats(double) {}
+  virtual bool envelope_override_restart() const { return false; }
+  virtual void set_envelope_override_restart(bool) {}
 
   // The sample picker for a sampler's slot: a dialog listing the sample folder.
   virtual void open_sample_picker(int) {}
@@ -104,9 +117,18 @@ class EditorModel {
   // Plays one macro on the synth with no note while its play button is held; -1 stops it.
   virtual void set_macro_preview(int) {}
 
+  // Opens the link inspector on everything one macro moves, near (x, y).
+  virtual void open_macro_inspector(int /*macro*/, double /*x*/, double /*y*/) {}
+  // Opens the link inspector on the links into these modulation targets, near (x, y).
+  virtual bool open_link_inspector(const std::string& /*name*/, std::vector<int> /*targets*/, double /*x*/,
+                                   double /*y*/) {
+    return false;
+  }
+
   virtual const LiveState* live() const = 0;  // null without a synth
   // Plays (on) or releases a note on the synth.
   virtual void play(int pitch, bool on, float velocity) = 0;
+  virtual void drag_baked_key(int) {}
   // Opens an https address in the user's default web browser.
   virtual void open_url(const std::string&) {}
   virtual void open_about() {}
@@ -116,7 +138,7 @@ class EditorModel {
   virtual void hover_special_assignment(int, Rect) {}
   virtual void edit_special_assignment(const SpecialAssignment&) {}
   virtual void remove_special_assignment(const SpecialAssignment&) {}
-  virtual const SpectrumAnalyser& spectrum() const = 0;
+  virtual const SpectrumAnalyser& spectrum(int uid) const = 0;
   virtual double sample_rate() const = 0;
 
   // View settings that outlive a rebuild of the components (scroll positions, folded modules).

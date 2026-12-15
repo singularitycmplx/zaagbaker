@@ -6,7 +6,9 @@
 #include <cstring>
 
 #include "dsp.h"
+#include "dsp/chord_bank.h"
 #include "ui/modulation.h"
+#include "ui/number_field.h"
 
 namespace zaagbaker::ui {
 namespace {
@@ -14,6 +16,8 @@ namespace {
 constexpr double kEqCard = 296, kShaperCard = 288, kKnobCard = 140;
 constexpr double kEqWidth = 600, kShaperWidth = 400;
 constexpr double kDistortionWidth = 320, kDistortionPlot = 160, kDistortionPlotTop = 84;
+constexpr double kChordWidth = 480, kChordCard = 400, kChordPlotTop = 80, kChordPlot = 200, kChordKnobY = 340;
+constexpr double kChordPianoHeight = 24;  // the strip of keys at the foot of the plot
 constexpr double kKnobStep = 96;  // centre to centre
 constexpr double kPlotBottom = 44;  // below the waveshaper's plot: its dry / wet bar
 constexpr double kKnobRadius = 22;
@@ -57,6 +61,7 @@ double card_width(const ModuleData& m) {
   if (m.type == ModuleType::Eq) return std::max(kEqWidth, needed);
   if (m.type == ModuleType::Shaper) return std::max(kShaperWidth, needed);
   if (m.type == ModuleType::Distortion) return std::max(kDistortionWidth, needed);
+  if (m.type == ModuleType::ChordResonator) return std::max(kChordWidth, needed);
   if (m.type == ModuleType::PitchShift)
     return std::max(420.0, 32 + kKnobStep * (m.p[3] >= 1.5f ? 4 : 3));
   return std::max(needed, 32 + kKnobStep * module_info(m.type).params);
@@ -68,12 +73,18 @@ double card_height(const ModuleData& m, bool folded) {
   if (m.type == ModuleType::Shaper) return kShaperCard;
   if (m.type == ModuleType::Distortion) return kDistortionPlotTop + kDistortionPlot + 14;
   if (m.type == ModuleType::Gate) return 270;
+  if (m.type == ModuleType::ChordResonator) return kChordCard;
   return kKnobCard;
 }
 
 Patch showroom_patch() {
   Patch p;
   for (int kind = 1; kind < kOscKinds; ++kind) add_oscillator(p, kind - 1, static_cast<OscKind>(kind));
+  // Both of the modulator column's fixed cards.
+  p.osc[0].retrigger_mode = 2;
+  p.pitch.adsr = true;
+  p.pitch.depth = 12.0f;
+  p.osc[0].pitch_env = true;
   int uid = 1;
   for (int t = 0; t < kModuleTypes; ++t, ++uid)
     insert_module(p.rack, make_module(static_cast<ModuleType>(t), uid), p.rack.count);
@@ -169,6 +180,31 @@ class ModGrip : public Component {
   bool held_ = false;
   double press_y_ = 0.0;
 };
+// Movement the patch has outside its modulators: what it is, and its switch.
+class FixedSourceCard : public Panel {
+ public:
+  FixedSourceCard(std::string title, std::function<std::string()> detail, std::function<bool()> on,
+                  std::function<void()> toggle)
+      : Panel(), detail_(std::move(detail)), name_(std::move(title)) {
+    switch_ = &add<Button>();
+    switch_->label = [on] { return std::string(on() ? "ON" : "OFF"); };
+    switch_->lit = on;
+    switch_->action = std::move(toggle);
+  }
+  Button& switch_button() { return *switch_; }
+  void on_layout() override { switch_->set_bounds({bounds_.x + bounds_.w - 52, bounds_.y + 8, 40, 20}); }
+  void paint(const Painter& p) override {
+    p.label(bounds_.x + 16, bounds_.y + 22, name_, 11, p.t.text, true);
+    p.label(bounds_.x + 16, bounds_.y + 40, detail_(), 9, p.t.text_dim);
+    p.label(bounds_.x + 16, bounds_.y + 53, "Follows OVERRIDE", 9, p.t.text_dim);
+  }
+  void hash(Hash& h) const override { h.add(detail_()); }
+
+ private:
+  std::function<std::string()> detail_;
+  std::string name_;
+  Button* switch_;
+};
 }  // namespace
 
 ModulatorColumn::ModulatorColumn(EditorModel& model) : ScrollView(model, "mods") {
@@ -230,13 +266,22 @@ ModulatorColumn::ModulatorColumn(EditorModel& model) : ScrollView(model, "mods")
       });
       card.cancel->id = id + ".cancel";
       card.cancel->visible = model.recording_macro() == slot;
+      // Depth, a manual position, and every target the macro moves, in the link inspector.
+      card.tune = &add<Button>("TUNE");
+      card.tune->id = id + ".tune";
+      card.tune->action = [this, slot, button = card.tune] {
+        if (model_.recording_macro() >= 0) return;
+        const Rect r = button->bounds();
+        model_.open_macro_inspector(slot, r.x + r.w, r.y);
+      };
     }
     envs_.push_back(card);
   }
 }
 
 double ModulatorColumn::content_length() const {
-  return envs_.empty() ? 32 : 32 + envs_.size() * (kEnvCard + kGutter) - kGutter;
+  const double fixed = fixed_.size() * (kFixedCard + kGutter);
+  return envs_.empty() && fixed_.empty() ? 32 : 32 + fixed + envs_.size() * (kEnvCard + kGutter) - kGutter;
 }
 
 void ModulatorColumn::begin_drag(int index) {
@@ -277,6 +322,10 @@ void ModulatorColumn::place_content(const Rect& area) {
   double y = area.y;
   add_->set_bounds({area.x, y, 138, 24});
   y += 32;
+  for (Component* card : fixed_) {
+    card->set_bounds({area.x, y, area.w, kFixedCard});
+    y += kFixedCard + kGutter;
+  }
   for (const auto& card : envs_) {
     card.env->set_bounds({area.x, y, area.w, kEnvCard});
     if (card.grip) card.grip->set_bounds({area.x + 8, y + 6, 10, 16});
@@ -289,6 +338,7 @@ void ModulatorColumn::place_content(const Rect& area) {
       card.play->set_bounds({area.x + 10, actions, 28, 20});
       card.record->set_bounds({area.x + 44, actions, 56, 20});
       card.cancel->set_bounds({area.x + 104, actions, 48, 20});
+      if (card.tune) card.tune->set_bounds({area.x + 156, actions, 48, 20});
     }
     y += kEnvCard + kGutter;
   }
@@ -341,6 +391,172 @@ class DistortionPlot : public Component {
   }
 
  private:
+  EditorModel& model_;
+  int uid_;
+};
+
+// ---- The chord resonator ----
+
+// The root the module is using: the note being played when it follows, else the setting.
+int chord_root_now(const ModuleData& m, const LiveState* live) {
+  if (m.p[kChordFollow] >= 0.5f && live) {
+    const int note = live->played_note.load(std::memory_order_relaxed);
+    if (note >= 0) return dsp::pitch_class(note);
+  }
+  return dsp::pitch_class(static_cast<int>(std::lround(m.p[kChordRoot])));
+}
+int chord_type_of(const ModuleData& m) { return dsp::clamp_chord(static_cast<int>(std::lround(m.p[kChordParam]))); }
+int chord_mask_of(const ModuleData& m) { return static_cast<int>(std::lround(m.p[kChordMask])) & dsp::kChordMaskBits; }
+
+// One colour for each of the twelve notes, so every octave of a note looks alike.
+Color note_color(int pc) { return from_hsv({dsp::pitch_class(pc) / 12.0, 0.55, 1.0}); }
+
+// The peaks across the spectrum, and under them one octave of keys with the chord lit.
+class ChordPlot : public Component {
+ public:
+  ChordPlot(EditorModel& model, int uid) : model_(model), uid_(uid) {}
+
+  void hash(Hash& h) const override {
+    if (const auto* m = find_module(model_.preset().rack, uid_)) {
+      for (int i = 0; i < kMaxParams; ++i) h.add(m->p[i]);
+      h.add(m->enabled);
+    }
+  }
+  void live_hash(Hash& h) const override {
+    const auto* m = find_module(model_.preset().rack, uid_);
+    if (m && m->p[kChordFollow] >= 0.5f) h.add(chord_root_now(*m, model_.live()));
+    if (!model_.live()) return;
+    // The spectrum in quarter dB; below the display's floor it all looks the same.
+    const SpectrumAnalyser& an = model_.spectrum(uid_);
+    for (int k = 0; k < SpectrumAnalyser::kPoints; ++k) h.add(static_cast<int>(std::max(an.db(k), -56.0) * 4.0));
+  }
+  void live_rects(std::vector<Rect>& out) const override { out.push_back(bounds_); }
+
+  bool interactive() const override { return true; }
+  bool hit(double x, double y) const override { return piano().contains(x, y); }
+  bool press(const MouseEvent& e) override {
+    const auto* m = find_module(model_.preset().rack, uid_);
+    if (e.button != MouseButton::Left || !m || m->p[kChordFollow] >= 0.5f) return false;  // it is following
+    const int pc = key_at(e.x, e.y);
+    if (pc < 0) return false;
+    // A custom chord: each key switches its note on or off. Any other chord: the key is the root.
+    if (chord_type_of(*m) == dsp::kChordCustom) {
+      model_.send(Edit::param(uid_, kChordMask, static_cast<float>(chord_mask_of(*m) ^ (1 << pc))));
+      return true;
+    }
+    model_.send(Edit::param(uid_, kChordRoot, static_cast<float>(pc)));
+    return true;
+  }
+
+  void paint(const Painter& p) override {
+    const auto* m = find_module(model_.preset().rack, uid_);
+    if (!m) return;
+    const Rect plot = graph();
+    p.r.fill(plot, 4, p.t.well);
+    const int root = chord_root_now(*m, model_.live()), chord = chord_type_of(*m);
+    const bool follow = m->p[kChordFollow] >= 0.5f;
+    const int root_setting = dsp::pitch_class(static_cast<int>(std::lround(m->p[kChordRoot])));
+    const int mask = dsp::sounding_mask(chord_mask_of(*m), chord, follow, root, root_setting);
+    int pcs[dsp::kChordMaxTones];
+    const int tones = dsp::chord_pitch_classes(root, chord, mask, pcs);
+
+    // A grid by decade, and the part under the low cut.
+    const double low_cut = std::clamp<double>(m->p[kChordLowCut], 20.0, 400.0);
+    for (const double hz : {100.0, 1000.0, 10000.0}) {
+      const Point line[] = {{x_of(hz), plot.y + 14}, {x_of(hz), plot.y + plot.h}};
+      p.r.polyline(line, 2, p.t.grid, 1);
+      char text[16];
+      std::snprintf(text, sizeof text, hz >= 1000.0 ? "%.0fk" : "%.0f", hz >= 1000.0 ? hz / 1000.0 : hz);
+      p.label(x_of(hz) + 3, plot.y + plot.h - 4, text, 9, p.t.text_dim, true);
+    }
+    p.r.fill({plot.x, plot.y, x_of(low_cut) - plot.x, plot.h}, 4, p.t.bg.with(0.35));
+    if (model_.live() && !p.draft) paint_spectrum(p, plot);
+    p.label(plot.x + 8, plot.y + 12, std::string(dsp::note_name(root)) + " " + dsp::kChords[chord].name, 10, p.t.text, true);
+    if (follow) p.label(plot.x + plot.w - 8, plot.y + 12, "FOLLOWING", 8, p.t.text_dim, true, Align::Right);
+    if (tones == 0) p.label(plot.x + plot.w / 2, plot.y + plot.h / 2, "NO NOTES: CLICK KEYS BELOW", 10, p.t.text_dim, true, Align::Center);
+
+    // One spike for every peak. Height is the gain, thickness the width of the peak (a narrow one
+    // is a fine line), and dimmer the less of it is mixed in.
+    const double resonance = std::clamp<double>(m->p[kChordResonance], 0.0, 100.0) * 0.01;
+    const double gain = std::clamp((m->p[kChordGain] + 24.0) / 48.0, 0.0, 1.0);
+    const double mix = std::clamp<double>(m->p[kChordMix], 0.0, 100.0) * 0.01;
+    const double base = plot.y + plot.h - 1, top = plot.y + 18;
+    const double height = (base - top) * (0.35 + 0.65 * gain);
+    const double thick = 6.0 - 3.0 * resonance;
+    double freq[dsp::kChordSlots];
+    dsp::chord_slots(root, chord, mask, low_cut, 12000.0, freq);
+    const double alpha = (m->enabled ? 0.9 : 0.35) * (0.3 + 0.7 * mix);
+    for (int i = 0; i < dsp::kChordSlots; ++i) {
+      if (freq[i] <= 0.0) continue;
+      const int tone = i / dsp::kChordOctaves;
+      const int pc = pcs[tone];
+      const double x = x_of(freq[i]);
+      const Point spike[] = {{x, base}, {x, base - height * (tone == 0 ? 1.0 : 0.88)}};
+      p.r.polyline(spike, 2, note_color(pc).with(alpha), thick);
+    }
+
+    // The keys of one octave: the notes of the chord lit in their colours.
+    const Rect keys = piano();
+    bool lit[12] = {};
+    for (int t = 0; t < tones; ++t) lit[pcs[t]] = true;
+    static constexpr int kWhite[7] = {0, 2, 4, 5, 7, 9, 11};
+    static constexpr int kBlack[5] = {1, 3, 6, 8, 10};
+    static constexpr double kBlackAt[5] = {1, 2, 4, 5, 6};  // in white keys from the left
+    const double white = keys.w / 7.0;
+    for (int w = 0; w < 7; ++w) {
+      const int pc = kWhite[w];
+      const Rect key{keys.x + w * white + 1, keys.y, white - 2, keys.h};
+      p.r.fill(key, 3, lit[pc] ? note_color(pc).with(0.9) : p.t.text.with(0.14));
+      if (pc == root) p.r.stroke(key, 3, p.t.text, 1.5);
+      if (lit[pc]) p.label(key.x + key.w / 2, key.y + key.h - 4, dsp::note_name(pc), 8, rgb(0x101018), true, Align::Center);
+    }
+    for (int b = 0; b < 5; ++b) {
+      const int pc = kBlack[b];
+      const Rect key{keys.x + kBlackAt[b] * white - white * 0.3, keys.y, white * 0.6, keys.h * 0.6};
+      p.r.fill(key, 2, lit[pc] ? note_color(pc) : p.t.bg.with(0.9));
+      if (pc == root) p.r.stroke(key, 2, p.t.text, 1.5);
+    }
+  }
+
+ private:
+  // The module's output, as a faint curve under the spikes. Quieter parts are cubed down, as in
+  // the EQ's spectrum, so only the strong content stands out.
+  void paint_spectrum(const Painter& p, const Rect& plot) const {
+    constexpr double kTop = -8.0, kFloor = -56.0;
+    const SpectrumAnalyser& an = model_.spectrum(uid_);
+    const int n = SpectrumAnalyser::kPoints;
+    const double base = plot.y + plot.h - 1, height = plot.h * 0.9;
+    std::vector<Point> curve;
+    curve.reserve(n);
+    for (int k = 0; k < n; ++k) {
+      const double lin = std::clamp((an.db(k) - kFloor) / (kTop - kFloor), 0.0, 1.0);
+      const double hz = 20.0 * std::pow(1000.0, (k + 0.5) / n);
+      curve.push_back({x_of(hz), base - lin * lin * lin * height});
+    }
+    p.r.polyline(curve.data(), curve.size(), p.t.secondary.with(0.6), 1.5);
+  }
+
+  Rect graph() const { return {bounds_.x, bounds_.y, bounds_.w, bounds_.h - kChordPianoHeight - 6}; }
+  Rect piano() const { return {bounds_.x, bounds_.y + bounds_.h - kChordPianoHeight, bounds_.w, kChordPianoHeight}; }
+  // 20 Hz to 16 kHz, spread evenly by octave.
+  double x_of(double hz) const {
+    const Rect plot = graph();
+    return plot.x + plot.w * std::clamp(std::log(hz / 20.0) / std::log(800.0), 0.0, 1.0);
+  }
+  // The note of the key under a point, or -1.
+  int key_at(double x, double y) const {
+    const Rect keys = piano();
+    if (!keys.contains(x, y)) return -1;
+    static constexpr int kWhite[7] = {0, 2, 4, 5, 7, 9, 11};
+    static constexpr int kBlack[5] = {1, 3, 6, 8, 10};
+    static constexpr double kBlackAt[5] = {1, 2, 4, 5, 6};
+    const double white = keys.w / 7.0;
+    if (y < keys.y + keys.h * 0.6)
+      for (int b = 0; b < 5; ++b)
+        if (std::fabs(x - (keys.x + kBlackAt[b] * white)) < white * 0.3) return kBlack[b];
+    return kWhite[std::clamp(static_cast<int>((x - keys.x) / white), 0, 6)];
+  }
+
   EditorModel& model_;
   int uid_;
 };
@@ -406,6 +622,102 @@ class GateScope : public Component {
   EditorModel& model_;
   int uid_;
 };
+
+void set_tree_visible(Component& c, bool on) {
+  c.visible = on;
+  for (const auto& child : c.children()) set_tree_visible(*child, on);
+}
+
+// The settings of the MULTI PEAK band that was last picked: its number of peaks, the spread
+// spacing and the direction it fans out.
+class MultiPeakPanel : public Component {
+ public:
+  MultiPeakPanel(EditorModel& model, EqEditor& eq, int uid) : model_(model), eq_(eq), uid_(uid) {
+    id = "module." + std::to_string(uid) + ".multi_peak";
+    peaks_ = &add<NumberField>("PEAKS", dsp::kMultiPeakMin, dsp::kMultiPeakMax,
+                               [this] { return peaks(); }, [this](int v) { return set_peaks(v); });
+    peaks_->id = id + ".count";
+    peaks_->down().id = id + ".count.down";
+    peaks_->up().id = id + ".count.up";
+    mode_ = &add<Button>("", [this] { cycle_mode(); });
+    mode_->id = id + ".mode";
+    mode_->label = [this] { return std::string(kSpreadModeNames[mode()]); };
+    direction_ = &add<Button>("", [this] { cycle_direction(); });
+    direction_->id = id + ".direction";
+    direction_->label = [this] { return std::string(kSpreadDirNames[direction()]); };
+  }
+
+  void on_layout() override {
+    const Rect& q = bounds_;
+    peaks_->set_bounds({q.x + 10, q.y + 16, 96, 26});
+    mode_->set_bounds({q.x + 118, q.y + 16, 150, 26});
+    direction_->set_bounds({q.x + 280, q.y + 16, 118, 26});
+  }
+
+  void paint(const Painter& p) override {
+    const Rect& q = bounds_;
+    p.drop_shadow(q, 10, 8, (p.t.light ? 0.015 : 0.030));
+    p.r.fill(q, 10, mix(p.t.panel, p.t.text, 0.06));
+    p.r.stroke(q, 10, p.t.text.with(0.20), 1);
+    p.label(q.x + 118, q.y + 11, "SPREAD", 8, p.t.text_dim, true);
+    p.label(q.x + 280, q.y + 11, "DIRECTION", 8, p.t.text_dim, true);
+  }
+
+  void hash(Hash& h) const override { h.add(visible).add(peaks()).add(mode()).add(direction()); }
+
+ private:
+  const ModuleData* module() const { return find_module(model_.preset().rack, uid_); }
+  const BandData* band() const {
+    const ModuleData* m = module();
+    const int i = eq_.multi_peak_band();
+    return m && i >= 0 ? &m->eq.band[i] : nullptr;
+  }
+  int peaks() const {
+    const BandData* b = band();
+    return b ? b->peaks : 3;
+  }
+  int mode() const {
+    const BandData* b = band();
+    return b ? std::clamp(b->spread_mode, 0, dsp::kSpreadModeCount - 1) : dsp::kSpreadModeLinear;
+  }
+  int direction() const {
+    const BandData* b = band();
+    return b ? std::clamp(b->spread_dir, 0, dsp::kSpreadDirCount - 1) : dsp::kSpreadDirCentered;
+  }
+  void put(const BandData& b) {
+    const int i = eq_.multi_peak_band();
+    if (i >= 0) model_.send(Edit::of_band(uid_, i, b));
+  }
+  std::string set_peaks(int v) {
+    if (const BandData* b = band()) {
+      BandData next = *b;
+      next.peaks = v;
+      put(next);
+    }
+    return "";
+  }
+  void cycle_mode() {
+    if (const BandData* b = band()) {
+      BandData next = *b;
+      next.spread_mode = (mode() + 1) % dsp::kSpreadModeCount;
+      put(next);
+    }
+  }
+  void cycle_direction() {
+    if (const BandData* b = band()) {
+      BandData next = *b;
+      next.spread_dir = (direction() + 1) % dsp::kSpreadDirCount;
+      put(next);
+    }
+  }
+
+  EditorModel& model_;
+  EqEditor& eq_;
+  int uid_;
+  NumberField* peaks_ = nullptr;
+  Button* mode_ = nullptr;
+  Button* direction_ = nullptr;
+};
 }  // namespace
 
 ModuleCard::ModuleCard(EditorModel& model, RackColumn& column, int uid)
@@ -431,6 +743,9 @@ ModuleCard::ModuleCard(EditorModel& model, RackColumn& column, int uid)
   if (m.type == ModuleType::Eq) {
     eq_ = &add<EqEditor>(model_, uid_);
     eq_->id = id + ".graph";
+    auto& multi_peak = add<MultiPeakPanel>(model_, *eq_, uid_);
+    multi_peak_ = &multi_peak;
+    set_tree_visible(*multi_peak_, false);
   } else if (m.type == ModuleType::Shaper) {
     shaper_ = &add<ShaperEditor>(model_, uid_);
     shaper_->id = id + ".graph";
@@ -442,6 +757,7 @@ ModuleCard::ModuleCard(EditorModel& model, RackColumn& column, int uid)
     mix_->value = [this, &info] { return setting_text(info, data().p[kShaperMix]); };
     mix_->set = [this](double n) { model_.send(Edit::param(uid_, kShaperMix, static_cast<float>(n))); };
     mix_->key = target_key(uid_, kShaperMix);
+    mix_->linked = [this] { return links_to(model_.preset(), target_key(uid_, kShaperMix)); };
     mix_->modulated = [this, &info](double* now) {
       float env[kModSources];
       const Patch& p = model_.preset();
@@ -494,7 +810,84 @@ ModuleCard::ModuleCard(EditorModel& model, RackColumn& column, int uid)
         model_.open_menu(std::move(items), "DISTORTION", algorithm_->bounds().x, algorithm_->bounds().y + 24);
       };
     }
+    if (m.type == ModuleType::ChordResonator) {
+      chord_plot_ = &add<ChordPlot>(model_, uid_);
+      chord_plot_->id = id + ".graph";
+      // The chord and the root are menus and the follow is a switch; the other four are knobs.
+      chord_ = &add<Button>();
+      chord_->id = id + ".chord";
+      chord_->label = [this] { return std::string(dsp::kChords[chord_type_of(data())].name); };
+      chord_->action = [this] {
+        std::vector<MenuItem> items;
+        for (int i = 0; i <= dsp::kChordCustom; ++i) {
+          MenuItem item;
+          item.label = dsp::kChords[i].name;
+          item.checked = chord_type_of(data()) == i;
+          item.action = [this, i] { model_.send(Edit::param(uid_, kChordParam, static_cast<float>(i))); };
+          items.push_back(std::move(item));
+        }
+        model_.open_menu(std::move(items), "CHORD", chord_->bounds().x, chord_->bounds().y + 24);
+      };
+      follow_ = &add<Button>();
+      follow_->id = id + ".follow";
+      follow_->label = [] { return std::string("FOLLOW"); };
+      follow_->lit = [this] { return data().p[kChordFollow] >= 0.5f; };
+      follow_->action = [this] {
+        model_.send(Edit::param(uid_, kChordFollow, data().p[kChordFollow] >= 0.5f ? 0.0f : 1.0f));
+      };
+      chord_shape_ = &add<Button>();
+      chord_shape_->id = id + ".shape";
+      chord_shape_->label = [this] { return std::string(data().p[kChordShape] >= 0.5f ? "COMB" : "PEAKS"); };
+      chord_shape_->action = [this] {
+        std::vector<MenuItem> items;
+        for (int i = 0; i < 2; ++i) {
+          MenuItem item;
+          item.label = i == 0 ? "Peaks (filter)" : "Comb";
+          item.checked = (data().p[kChordShape] >= 0.5f) == (i == 1);
+          item.action = [this, i] { model_.send(Edit::param(uid_, kChordShape, static_cast<float>(i))); };
+          items.push_back(std::move(item));
+        }
+        model_.open_menu(std::move(items), "SHAPE", chord_shape_->bounds().x, chord_shape_->bounds().y + 24);
+      };
+      chord_waterfall_ = &add<Button>();
+      chord_waterfall_->id = id + ".waterfall";
+      chord_waterfall_->label = [this] {
+        const int ms = static_cast<int>(std::lround(data().p[kChordWaterfall]));
+        return ms <= 0 ? std::string("WF OFF") : "WF " + std::to_string(ms) + " ms";
+      };
+      chord_waterfall_->action = [this] {
+        static constexpr int kSteps[] = {0, 5, 10, 20, 30, 50};
+        std::vector<MenuItem> items;
+        for (const int ms : kSteps) {
+          MenuItem item;
+          item.label = ms == 0 ? "Off" : std::to_string(ms) + " ms";
+          item.checked = static_cast<int>(std::lround(data().p[kChordWaterfall])) == ms;
+          item.action = [this, ms] { model_.send(Edit::param(uid_, kChordWaterfall, static_cast<float>(ms))); };
+          items.push_back(std::move(item));
+        }
+        model_.open_menu(std::move(items), "WATERFALL", chord_waterfall_->bounds().x,
+                         chord_waterfall_->bounds().y + 24);
+      };
+      root_ = &add<Button>();
+      root_->id = id + ".root";
+      root_->label = [this] {
+        return "ROOT " + std::string(dsp::note_name(static_cast<int>(std::lround(data().p[kChordRoot]))));
+      };
+      root_->action = [this] {
+        std::vector<MenuItem> items;
+        for (int i = 0; i < 12; ++i) {
+          MenuItem item;
+          item.label = dsp::note_name(i);
+          item.checked = dsp::pitch_class(static_cast<int>(std::lround(data().p[kChordRoot]))) == i;
+          item.action = [this, i] { model_.send(Edit::param(uid_, kChordRoot, static_cast<float>(i))); };
+          items.push_back(std::move(item));
+        }
+        model_.open_menu(std::move(items), "ROOT", root_->bounds().x, root_->bounds().y + 24);
+      };
+    }
     for (int i = 0; i < type.params; ++i) {
+      // The menus and the switch, above, and the settings that are menus too.
+      if (m.type == ModuleType::ChordResonator && (i < 3 || i >= 7)) continue;
       if (m.type == ModuleType::Distortion && i == 1) continue;  // the mode is the menu above
       if (m.type == ModuleType::PitchShift) {
         const int algorithm = std::clamp(static_cast<int>(std::round(m.p[3])), 0, 2);
@@ -512,6 +905,7 @@ ModuleCard::ModuleCard(EditorModel& model, RackColumn& column, int uid)
         model_.send(Edit::param(uid_, i, static_cast<float>(info.min + n * range)));
       };
       k.key = target_key(uid_, i);
+      k.linked = [this, i] { return links_to(model_.preset(), target_key(uid_, i)); };
       if (info.mod_scale != 0.0) {
         Knob* knob = &k;
         // Where the envelopes have the setting right now.
@@ -557,14 +951,31 @@ void ModuleCard::on_layout() {
     if (distortion_plot_) algorithm_->set_bounds({q.x + 14, q.y + kCardHeader + 8, kDistortionPlot, 24});
     else algorithm_->set_bounds({q.x + q.w - 244, q.y + 8, 112, 24});
   }
-  if (eq_) eq_->set_bounds({q.x + 16, q.y + 46, q.w - 32, q.h - 62});
+  if (eq_) {
+    eq_->set_bounds({q.x + 16, q.y + 46, q.w - 32, q.h - 62});
+    if (multi_peak_) {
+      const double w = std::min(412.0, q.w - 32);
+      multi_peak_->set_bounds({q.x + std::floor((q.w - w) / 2), q.y + q.h - 54, w, 44});
+    }
+  }
   if (shaper_) {
     // The plot fills the card; the dry / wet bar sits under it.
     const double plot = q.h - 46 - kPlotBottom;
     shaper_->set_bounds({q.x + 16, q.y + 46, q.w - 32, plot});
     mix_->set_bounds({q.x + 16, q.y + 46 + plot + 16, q.w - 32, 16});
   }
-  if (distortion_plot_) {
+  if (chord_plot_) {
+    chord_->set_bounds({q.x + 16, q.y + 48, 116, 24});
+    follow_->set_bounds({q.x + 140, q.y + 48, 70, 24});
+    root_->set_bounds({q.x + 216, q.y + 48, 74, 24});
+    chord_shape_->set_bounds({q.x + 296, q.y + 48, 70, 24});
+    chord_waterfall_->set_bounds({q.x + 372, q.y + 48, 80, 24});
+    chord_plot_->set_bounds({q.x + 16, q.y + kChordPlotTop, q.w - 32, kChordPlot + kChordPianoHeight + 6});
+    const double row = kKnobStep * static_cast<double>(knobs_.size());
+    const double start = q.x + std::floor((q.w - row) / 2);
+    for (std::size_t i = 0; i < knobs_.size(); ++i)
+      knobs_[i]->place(start + kKnobStep / 2 + i * kKnobStep, q.y + kChordKnobY, kKnobRadius);
+  } else if (distortion_plot_) {
     distortion_plot_->set_bounds({q.x + 14, q.y + kDistortionPlotTop, kDistortionPlot, kDistortionPlot});
     knobs_.front()->place(q.x + (14 + kDistortionPlot + q.w) / 2,
                           q.y + kDistortionPlotTop + kDistortionPlot / 2, kKnobRadius);
@@ -577,6 +988,13 @@ void ModuleCard::on_layout() {
   }
   if (gate_scope_) gate_scope_->set_bounds({q.x + 12, q.y + 138, q.w - 24, q.h - 150});
   if (shade_) shade_->set_bounds({q.x + 1, q.y + kCardHeader, q.w - 2, q.h - kCardHeader - 1});
+}
+
+void ModuleCard::tick(double now) {
+  Component::tick(now);
+  if (!multi_peak_) return;
+  const bool show = eq_ && eq_->multi_peak_band() >= 0;
+  if (multi_peak_->visible != show) set_tree_visible(*multi_peak_, show);
 }
 
 void ModuleCard::scene(StaticScene& s) const { s.panels.push_back(bounds_); }
@@ -600,7 +1018,9 @@ void ModuleCard::paint(const Painter& p) {
   if (column_.dragged() == uid_) p.r.stroke(bounds_.grown(-1), kPanelCorner - 1, p.t.primary, 2);
 }
 
-void ModuleCard::hash(Hash& h) const { h.add(module_name(model_.preset().rack, uid_)).add(data().enabled); }
+void ModuleCard::hash(Hash& h) const {
+  h.add(module_name(model_.preset().rack, uid_)).add(data().enabled).add(eq_ ? eq_->multi_peak_band() : -1);
+}
 
 bool ModuleCard::hit(double x, double y) const { return bounds_.contains(x, y) && y < bounds_.y + kCardHeader; }
 
@@ -1022,6 +1442,7 @@ void Connector::open_menu(double x, double y) {
   offer("Space", ModuleType::Space, 0);
   offer("Tail gate", ModuleType::Gate, 0);
   offer("Pitch shift", ModuleType::PitchShift, 0);
+  offer("Chord resonator", ModuleType::ChordResonator, 0);
   if (items.empty()) {
     MenuItem full;
     full.label = "The rack is full";

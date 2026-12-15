@@ -11,6 +11,7 @@
 #include "rack/patch_io.h"
 #include "rack/fxp.h"
 #include "ui/modal.h"
+#include "ui/number_field.h"
 #include "version.h"
 #include "ui/pages.h"
 #include "ui/piano.h"
@@ -77,50 +78,40 @@ class EnvelopeFreezerButton : public Button {
   }
 };
 
+class PitchBakerButton : public Button {
+ public:
+  explicit PitchBakerButton(Editor& editor) : Button("PITCH BAKER", [&editor] { editor.start_pitch_baker(); }) {}
+
+  void paint(const Painter& p) override {
+    Button::paint(p);
+    const double cx = bounds_.x + bounds_.w / 2;
+    const double cy = bounds_.y + bounds_.h / 2;
+    p.sprite("icon/pitch-baker", cx - 48, cy - 104, 0);
+    p.label(cx, cy + 26, "Bake the ideal note's sound", 12, p.t.text_dim, false, Align::Center);
+    p.label(cx, cy + 43, "to a run of pitched keys", 12, p.t.text_dim, false, Align::Center);
+    p.label(cx, cy + 60, "that keep time", 12, p.t.text_dim, false, Align::Center);
+  }
+};
+
 class ZaagToolsDialog : public Modal {
  public:
-  ZaagToolsDialog(Editor& editor, Size size) : editor_(editor) {
+  ZaagToolsDialog(Editor& editor, Size size) {
     id = "zaag.tools.dialog";
     set_bounds({0, 0, double(size.w), double(size.h)});
     auto& card = add<EnvelopeFreezerButton>(editor);
     card.id = "zaag.tools.freezer";
     card.set_bounds({48, 110, 240, 240});
+    auto& baker = add<PitchBakerButton>(editor);
+    baker.id = "zaag.tools.baker";
+    baker.set_bounds({304, 110, 240, 240});
     auto& cancel = add<Button>("CANCEL", [&editor] { editor.close_zaag_tools(false); });
     cancel.id = "zaag.tools.cancel";
     cancel.set_bounds({double(size.w) - 180, 28, 132, 38});
-    // List saved assignments as well as the tool grid. This keeps MIDI keys outside the
-    // on-screen keyboard range editable and removable with a mouse.
-    int n = 0;
-    for (int note = 0; note < 128; ++note) {
-      SpecialAssignment assignment{};
-      if (!special_assignment_at(editor.preset(), note, assignment)) continue;
-      auto& entry = add<SpecialAssignmentPopup>(editor, assignment, Rect{320.0 + (n % 2) * 274.0,
-                                                                         110.0 + (n / 2) * 122.0, 260, 110});
-      entry.id = "zaag.tools.assignment." + std::to_string(note);
-      ++n;
-    }
-    has_assignments_ = n > 0;
-  }
-  void tick(double now) override {
-    Modal::tick(now);
-    has_assignments_ = false;
-    for (const auto& child : children()) {
-      auto* entry = dynamic_cast<SpecialAssignmentPopup*>(child.get());
-      if (!entry) continue;
-      SpecialAssignment current{};
-      entry->visible = special_assignment_at(editor_.preset(), entry->assignment().note, current) &&
-                       current.kind == entry->assignment().kind;
-      has_assignments_ = has_assignments_ || entry->visible;
-    }
   }
   void paint(const Painter& p) override {
     p.r.fill(bounds_, 0, p.t.bg);
     p.label(48, 55, "ZAAG TOOLS", 22, p.t.text, true);
-    if (has_assignments_) p.label(320, 98, "SPECIAL ASSIGNMENTS", 11, p.t.text_dim, true);
   }
- private:
-  Editor& editor_;
-  bool has_assignments_ = false;
 };
 
 class FreezeWizardDialog : public Modal {
@@ -131,25 +122,38 @@ class FreezeWizardDialog : public Modal {
     const Component* original = editor.root().find("piano");
     const Rect keys = original ? original->bounds() : Rect{12, double(size.h) - 84, double(size.w) - 24, 72};
     const double width = std::min(620.0, double(size.w) - 24.0);
-    box_ = {std::floor((size.w - width) / 2), keys.y - 206, width, 196};
+    box_ = {std::floor((size.w - width) / 2), keys.y - 246, width, 240};
     auto& mode = add<Button>("", [&editor] {
       if (auto* live = const_cast<LiveState*>(editor.live())) {
-        live->freeze_audition_mode.store((live->freeze_audition_mode.load() + 1) % 3);
+        live->freeze_audition_mode.store((live->freeze_audition_mode.load() + 1) % kFreezeAuditionModes);
         live->freeze_rejected_note.store(-1);
       }
     });
     mode.id = "zaag.freezer.mode";
     mode.label = [&editor] {
-      static const char* names[] = {"HELD NOTE", "EACH BEAT", "OFF"};
-      return std::string("AUDITION: ") + names[std::clamp(editor.live()->freeze_audition_mode.load(), 0, 2)];
+      static const char* names[kFreezeAuditionModes] = {"HELD NOTE", "EACH BEAT", "FROZEN", "OFF"};
+      return std::string("AUDITION: ") +
+             names[std::clamp(editor.live()->freeze_audition_mode.load(), 0, kFreezeAuditionModes - 1)];
     };
     mode.set_bounds({box_.x + 18, box_.y + 66, 180, 32});
+    auto& slider = add<Slider>();
+    slider.id = "zaag.freezer.slider";
+    slider.name = "DUTY CYCLE";
+    slider.norm = [&editor] { return std::clamp(editor.freezer_beat() / kEnvelopeOverrideBeats, 0.0, 1.0); };
+    slider.value = [&editor] {
+      char text[32];
+      std::snprintf(text, sizeof text, "%.2f BT", editor.freezer_beat());
+      return std::string(text);
+    };
+    slider.set = [&editor](double n) { editor.set_freezer_beat(n * kEnvelopeOverrideBeats); };
+    slider_ = {box_.x + 18, box_.y + 116, box_.w - 36, 34};
+    slider.set_bounds(slider_);
     auto& cancel = add<Button>("CANCEL", [&editor] { editor.close_zaag_tools(false); });
     cancel.id = "zaag.freezer.cancel";
-    cancel.set_bounds({box_.x + box_.w - 202, box_.y + 150, 85, 30});
+    cancel.set_bounds({box_.x + box_.w - 202, box_.y + 198, 85, 30});
     auto& set = add<Button>("OKAY", [&editor] { editor.close_zaag_tools(true); });
     set.id = "zaag.freezer.okay";
-    set.set_bounds({box_.x + box_.w - 105, box_.y + 150, 85, 30});
+    set.set_bounds({box_.x + box_.w - 105, box_.y + 198, 85, 30});
     auto& piano = add<Piano>(editor);
     piano.id = "zaag.freezer.piano";
     piano.set_bounds(keys);
@@ -159,18 +163,26 @@ class FreezeWizardDialog : public Modal {
     p.r.fill(box_, 12, mix(p.t.panel, p.t.text, 0.06));
     p.r.stroke(box_, 12, p.t.text.with(0.25), 1);
     p.label(box_.x + 18, box_.y + 25, "ENVELOPE FREEZER", 13, p.t.text, true);
-    p.label(box_.x + 18, box_.y + 48, "Press a key at the position to assign and preview it.", 11, p.t.text_dim);
+    p.label(box_.x + 18, box_.y + 48, "Set the duty cycle, then press a key to assign it.", 11, p.t.text_dim);
     const LiveState* live = editor_.live();
     const auto capture = live->freeze_capture.load(std::memory_order_acquire);
     const int rejected = live->freeze_rejected_note.load();
-    const bool off = live->freeze_audition_mode.load() == 2;
-    const Rect notice{box_.x + 18, box_.y + 108, box_.w - 36, 30};
+    const bool off = live->freeze_audition_mode.load() == kFreezeAuditionOff;
+    // Beat marks under the fader, numbered from 1 at its left edge.
+    for (int beat = 0; beat < static_cast<int>(kEnvelopeOverrideBeats); ++beat) {
+      const double x = slider_.x + slider_.w * beat / kEnvelopeOverrideBeats;
+      char text[8];
+      std::snprintf(text, sizeof text, "%d", beat + 1);
+      p.label(x, slider_.y + slider_.h + 3, text, 8, p.t.text_faint, false,
+              beat == 0 ? Align::Left : Align::Center);
+    }
+    const Rect notice{box_.x + 18, box_.y + 158, box_.w - 36, 30};
     p.r.fill(notice, 6, p.t.well);
     std::string message = "No assignment yet";
     if (capture) {
       static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
       const int note = freeze_capture_note(capture);
-      const float beat = freeze_capture_beat(capture);
+      const double beat = editor_.freezer_beat();
       const int whole = static_cast<int>(std::floor(beat));
       const int percent = std::min(99, static_cast<int>(std::lround((beat - whole) * 100.0f)));
       message = "Assign to " + std::string(names[note % 12]) + std::to_string(note / 12 - 1) +
@@ -178,15 +190,141 @@ class FreezeWizardDialog : public Modal {
     }
     p.label(notice.x + 10, notice.y + 20, message, 10.5, capture ? p.t.primary : p.t.text_dim, true);
     if (off) p.label(box_.x + 210, box_.y + 87, "Off: select an audition mode to record.", 10, p.t.text_dim);
-    else if (rejected >= 0) p.label(box_.x + 210, box_.y + 87, "That key has a special function.", 10, p.t.text_dim);
+    else if (rejected >= 0) p.label(box_.x + 210, box_.y + 87, "No freezer can take that key.", 10, p.t.text_dim);
   }
   void hash(Hash& h) const override {
     const LiveState* live = editor_.live();
-    h.add(live->freeze_capture.load()).add(live->freeze_rejected_note.load()).add(live->freeze_audition_mode.load());
+    h.add(live->freeze_capture.load()).add(live->freeze_rejected_note.load()).add(live->freeze_audition_mode.load())
+        .add(editor_.freezer_beat());
   }
  private:
   Editor& editor_;
   Rect box_{};
+  Rect slider_{};
+};
+
+// The name of a key, as the wizard writes it.
+std::string bake_key_name(int note) {
+  static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+  return std::string(names[note % 12]) + std::to_string(note / 12 - 1);
+}
+
+class PitchBakeDialog : public Modal {
+ public:
+  PitchBakeDialog(Editor& editor, Size size) : editor_(editor) {
+    id = "zaag.baker.dialog";
+    set_bounds({0, 0, double(size.w), double(size.h)});
+    const Component* original = editor.root().find("piano");
+    const Rect keys = original ? original->bounds() : Rect{12, double(size.h) - 84, double(size.w) - 24, 72};
+    const double width = std::min(620.0, double(size.w) - 24.0);
+    box_ = {std::floor((size.w - width) / 2), keys.y - 206, width, 196};
+    const double field_w = (width - 36 - 24) / 3;
+    const double top = box_.y + 70;
+    const auto place = [&](NumberField& field, int column) {
+      field.set_bounds({box_.x + 18 + column * (field_w + 12), top, field_w, 34});
+    };
+    auto& offset = add<NumberField>(
+        "OFFSET FROM IDEAL", kBakeOffsetMin, kBakeOffsetMax,
+        [&editor] {
+          const BakeBlock d = editor.pitch_baker_draft();
+          return d.anchor < 0 ? 0 : d.anchor - editor.preset().ideal_note;
+        },
+        [this](int v) {
+          BakeBlock next = editor_.pitch_baker_draft();
+          const int ideal = editor_.preset().ideal_note;
+          next.anchor = ideal < 0 ? -1 : ideal + v;
+          return offer(next);
+        },
+        true);
+    offset.id = "zaag.baker.offset";
+    offset.down().id = "zaag.baker.offset.down";
+    offset.up().id = "zaag.baker.offset.up";
+    place(offset, 0);
+    auto& below = add<NumberField>(
+        "KEYS BELOW", 0, kBakeMaxReach, [&editor] { return editor.pitch_baker_draft().below; },
+        [this](int v) {
+          BakeBlock next = editor_.pitch_baker_draft();
+          next.below = v;
+          return offer(next);
+        });
+    below.id = "zaag.baker.below";
+    below.down().id = "zaag.baker.below.down";
+    below.up().id = "zaag.baker.below.up";
+    place(below, 1);
+    auto& above = add<NumberField>(
+        "KEYS ABOVE", 0, kBakeMaxReach, [&editor] { return editor.pitch_baker_draft().above; },
+        [this](int v) {
+          BakeBlock next = editor_.pitch_baker_draft();
+          next.above = v;
+          return offer(next);
+        });
+    above.id = "zaag.baker.above";
+    above.down().id = "zaag.baker.above.down";
+    above.up().id = "zaag.baker.above.up";
+    place(above, 2);
+    auto& cancel = add<Button>("CANCEL", [&editor] { editor.close_zaag_tools(false); });
+    cancel.id = "zaag.baker.cancel";
+    cancel.set_bounds({box_.x + box_.w - 202, box_.y + 150, 85, 30});
+    auto& set = add<Button>("OKAY", [&editor] { editor.close_zaag_tools(true); });
+    set.id = "zaag.baker.okay";
+    set.set_bounds({box_.x + box_.w - 105, box_.y + 150, 85, 30});
+    auto& piano = add<Piano>(editor);
+    piano.id = "zaag.baker.piano";
+    piano.set_bounds(keys);
+  }
+  void paint(const Painter& p) override {
+    p.big_shadow(box_, 12, 26, 12, p.t.light ? 0.45 : 0.70);
+    p.r.fill(box_, 12, mix(p.t.panel, p.t.text, 0.06));
+    p.r.stroke(box_, 12, p.t.text.with(0.25), 1);
+    p.label(box_.x + 18, box_.y + 25, "PITCH BAKER", 13, p.t.text, true);
+    p.label(box_.x + 18, box_.y + 48, "Play the keys to hear them. Each holds for 4 beats, then repeats the 4th.", 11,
+            p.t.text_dim);
+    const LiveState* live = editor_.live();
+    const BakeBlock d = editor_.pitch_baker_draft();
+    const int ideal = editor_.preset().ideal_note;
+    const Rect notice{box_.x + 18, box_.y + 112, box_.w - 36, 30};
+    p.r.fill(notice, 6, p.t.well);
+    std::string message = ideal < 0 ? "Set an ideal note first." : "There is no room for the keys.";
+    Color color = p.t.text_dim;
+    if (!reason_.empty()) {
+      message = reason_;
+      color = rgb(0xff5d6c);
+    } else if (d.anchor >= 0) {
+      message = "Keys " + bake_key_name(d.lo()) + " to " + bake_key_name(d.hi()) + " - " + bake_key_name(d.anchor) +
+                " plays " + bake_key_name(ideal) + ", each key a semitone apart";
+      color = p.t.primary;
+    }
+    p.label(notice.x + 10, notice.y + 20, message, 10.5, color, true);
+    if (d.anchor >= 0) {
+      const std::string state = live->bake_busy.load()
+                                    ? "Baking " + std::to_string(baked_keys(d)) + " / " + std::to_string(d.count())
+                                : live->bake_ready.load() ? "Samples ready."
+                                                          : "Waiting for audio...";
+      p.label(box_.x + 18, box_.y + 165, state, 10, p.t.text_dim);
+    }
+  }
+  void hash(Hash& h) const override {
+    const BakeBlock d = editor_.pitch_baker_draft();
+    const LiveState* live = editor_.live();
+    h.add(d.anchor).add(d.below).add(d.above).add(live->bake_ready.load()).add(live->bake_busy.load());
+    h.add(baked_keys(d)).add(reason_);
+  }
+ private:
+  // Takes the keys if the preset can have them: "" then, or the reason it cannot.
+  std::string offer(const BakeBlock& next) {
+    reason_ = editor_.set_pitch_baker_draft(next);
+    return reason_;
+  }
+  int baked_keys(const BakeBlock& d) const {
+    if (d.anchor < 0) return 0;
+    int n = 0;
+    for (int s = dsp::kBakeMaxReach - d.below; s <= dsp::kBakeMaxReach + d.above; ++s)
+      n += editor_.live()->bake_progress[s].load() >= 1.0f;
+    return n;
+  }
+  Editor& editor_;
+  Rect box_{};
+  std::string reason_;  // why the last change was refused, or ""
 };
 
 class MasterPitchDialog : public Modal {
@@ -343,6 +481,7 @@ Editor::Editor(EditorContext ctx, EditorHost* host)
 
 Editor::~Editor() {
   if (dialog_ && dialog_->id == "zaag.freezer.dialog" && ctx_.live) ctx_.live->freeze_setup.store(0);
+  if (dialog_ && dialog_->id == "zaag.baker.dialog" && ctx_.live) ctx_.live->bake_preview.store(-1);
   if (capturing_ideal_note_ && ctx_.live) ctx_.live->ideal_note_capture.store(-2);
   if (browser_ && library_) library_->closed();  // no preview outlives the window
 }
@@ -372,6 +511,7 @@ void Editor::rebuild() {
     release_pointers(*popover_);
     popover_.reset();
   }
+  close_inspector();
   drop_input();
   rebuild_wanted_ = false;
   wheeled_ = nullptr;
@@ -462,6 +602,7 @@ uint64_t Editor::path_shape() const {
     const int slot = mod_slot(preset_, i);
     h.add(slot).add(preset_.macro[slot]);
   }
+  h.add(has_pitch_envelope(preset_));
   return h.add(preset_.rack.count).value();
 }
 
@@ -582,6 +723,7 @@ void Editor::show_dialog(std::unique_ptr<Component> dialog) {
 
 void Editor::drop_dialog() {
   if (dialog_ && dialog_->id == "zaag.freezer.dialog" && ctx_.live) ctx_.live->freeze_setup.store(0);
+  if (dialog_ && dialog_->id == "zaag.baker.dialog" && ctx_.live) ctx_.live->bake_preview.store(-1);
   if (dialog_) release_pointers(*dialog_);
   dialog_.reset();
   dialog_close_requested_ = dialog_rebuild_requested_ = false;
@@ -630,6 +772,17 @@ void Editor::pull_host_values() {
     const float value = live.host_value[i].load();
     if (std::fabs(value - first->p[b.index]) > 1e-4f) find_module(preset_.rack, first->uid)->p[b.index] = value;
   }
+}
+
+// The override is a host parameter, so automation and the editor's own fader both reach us here.
+void Editor::pull_override_values() {
+  if (!ctx_.live) return;
+  const LiveState& live = *ctx_.live;
+  envelope_override_ = live.envelope_override_on.load(std::memory_order_relaxed);
+  envelope_override_restart_ = live.envelope_override_restart.load(std::memory_order_relaxed);
+  // Not while its fader is under the pointer: that would fight the drag.
+  if (!captured_ || captured_->id != "env.override.slider")
+    envelope_override_beats_ = live.envelope_override_beats.load(std::memory_order_relaxed);
 }
 
 void Editor::set_macro_preview(int slot) {
@@ -806,7 +959,8 @@ void Editor::remove_special_assignment(const SpecialAssignment& assignment) {
   SpecialAssignment current{};
   if (!special_assignment_at(preset_, assignment.note, current) || current.kind != assignment.kind) return;
   switch (assignment.kind) {
-    case SpecialAssignmentKind::EnvelopeFreeze: send(Edit::of(EditKind::EnvelopeFreeze, -1, 0, 0)); break;
+    case SpecialAssignmentKind::EnvelopeFreeze: send(Edit::of(EditKind::EnvelopeFreeze, assignment.note, 1, 0)); break;
+    case SpecialAssignmentKind::PitchBake: send(Edit::of(EditKind::PitchBake, -1)); break;
   }
   defer([this] { drop_special_assignment_popup(); });
 }
@@ -815,7 +969,10 @@ void Editor::edit_special_assignment(const SpecialAssignment& assignment) {
   SpecialAssignment current{};
   if (!special_assignment_at(preset_, assignment.note, current) || current.kind != assignment.kind) return;
   switch (assignment.kind) {
-    case SpecialAssignmentKind::EnvelopeFreeze: defer([this] { drop_special_assignment_popup(); show_envelope_freezer(); }); break;
+    case SpecialAssignmentKind::EnvelopeFreeze:
+      defer([this, note = assignment.note] { drop_special_assignment_popup(); show_envelope_freezer(note); });
+      break;
+    case SpecialAssignmentKind::PitchBake: defer([this] { drop_special_assignment_popup(); show_pitch_baker(); }); break;
   }
 }
 
@@ -1026,8 +1183,20 @@ void Editor::browser_sound_preview(int note, int bpm) {
   ctx_.live->preview_generation.fetch_add(1, std::memory_order_release);
 }
 
+bool Editor::editing_link() const {
+  for (const auto& in : inspectors_)
+    if (in->editing()) return true;
+  return false;
+}
+
+bool Editor::wants_text() const { return browser_open() || editing_link(); }
+
 bool Editor::key(const KeyEvent& e) {
   if (e.key == Key::Escape) return escape();
+  if (!menu_) {
+    for (auto it = inspectors_.rbegin(); it != inspectors_.rend(); ++it)
+      if ((*it)->editing()) return (*it)->key(e);
+  }
   if (menu_ && !menu_->closing()) return browser_ != nullptr;  // a question waits for its answer
   if (!browser_ || dialog_) return false;
   if (browser_closing_ || library_->form_leaving()) return true;
@@ -1129,12 +1298,52 @@ void Editor::set_master_pitch(double norm) {
 double Editor::effective_pitch() const {
   return ctx_.live ? ctx_.live->effective_pitch_norm.load(std::memory_order_relaxed) : master_pitch_;
 }
+double Editor::key_glide() const {
+  return ctx_.live ? ctx_.live->key_glide_norm.load(std::memory_order_relaxed) : key_glide_;
+}
+void Editor::set_key_glide(double norm) {
+  key_glide_ = std::clamp(norm, 0.0, 1.0);
+  if (ctx_.set_param) ctx_.set_param(kParamKeyGlide, key_glide_);
+}
+bool Editor::envelope_override() const {
+  return ctx_.live ? ctx_.live->envelope_override_on.load(std::memory_order_relaxed) : envelope_override_;
+}
+void Editor::set_envelope_override(bool on) {
+  envelope_override_ = on;
+  if (ctx_.live) ctx_.live->envelope_override_on.store(on, std::memory_order_relaxed);
+  if (ctx_.set_param) ctx_.set_param(kParamEnvelopeOverrideOn, on ? 1.0 : 0.0);
+}
+double Editor::envelope_override_beats() const {
+  return ctx_.live ? ctx_.live->envelope_override_beats.load(std::memory_order_relaxed) : envelope_override_beats_;
+}
+bool Editor::envelope_override_restart() const {
+  return ctx_.live ? ctx_.live->envelope_override_restart.load(std::memory_order_relaxed) : envelope_override_restart_;
+}
+void Editor::set_envelope_override_restart(bool on) {
+  envelope_override_restart_ = on;
+  if (ctx_.live) ctx_.live->envelope_override_restart.store(on, std::memory_order_relaxed);
+  if (ctx_.set_param) ctx_.set_param(kParamEnvelopeOverrideRestart, on ? 1.0 : 0.0);
+}
+void Editor::set_envelope_override_beats(double beats) {
+  envelope_override_beats_ = std::clamp(beats, 0.0, kEnvelopeOverrideBeats);
+  if (ctx_.live)
+    ctx_.live->envelope_override_beats.store(static_cast<float>(envelope_override_beats_), std::memory_order_relaxed);
+  if (ctx_.set_param)
+    ctx_.set_param(kParamEnvelopeOverride, envelope_override_beats_ / kEnvelopeOverrideBeats);
+}
 bool Editor::key_mapped_pitch() const {
   return ctx_.live ? ctx_.live->key_mapped_pitch.load(std::memory_order_relaxed) : key_mapped_pitch_;
 }
 void Editor::set_key_mapped_pitch(bool enabled) {
   key_mapped_pitch_ = enabled;
   if (ctx_.set_param) ctx_.set_param(kParamKeyMappedPitch, enabled ? 1.0 : 0.0);
+}
+bool Editor::key_legato() const {
+  return ctx_.live ? ctx_.live->key_legato.load(std::memory_order_relaxed) : key_legato_;
+}
+void Editor::set_key_legato(bool enabled) {
+  key_legato_ = enabled;
+  if (ctx_.set_param) ctx_.set_param(kParamKeyLegato, enabled ? 1.0 : 0.0);
 }
 int Editor::pitch_algorithm() const {
   return ctx_.live ? ctx_.live->pitch_algorithm.load(std::memory_order_relaxed) : pitch_algorithm_;
@@ -1194,9 +1403,22 @@ void Editor::tick(double now) {
     }
   }
   sync_preset();
-  if (ctx_.live) pull_host_values();
+  if (ctx_.live) {
+    pull_host_values();
+    pull_override_values();
+  }
   if (ctx_.edits) flush_edits();
-  if (ctx_.live && page() == Page::Signal) spectrum_.update(ctx_.live->output_tap, sample_rate());
+  if (ctx_.live && page() == Page::Signal) {
+    for (int i = 0; i < kMaxModules; ++i) {
+      const auto& tap = ctx_.live->eq_taps[i];
+      const int uid = tap.uid.load(std::memory_order_acquire);
+      if (uid != spectrum_uids_[i]) {
+        spectra_[i].reset();
+        spectrum_uids_[i] = uid;
+      }
+      if (uid) spectra_[i].update(tap.left, sample_rate(), &tap.right);
+    }
+  }
   if (ctx_.live && now_ >= next_guess_) {
     next_guess_ = now_ + 0.25;
     note_guess_.update(ctx_.live->output_tap, sample_rate());
@@ -1234,6 +1456,15 @@ void Editor::tick(double now) {
   if (special_assignment_popup_) walk(*special_assignment_popup_, [&](Component& c) { c.tick(now); });
   if (popover_) walk(*popover_, [&](Component& c) { c.tick(now); });
   finish_popover();
+  for (auto it = inspectors_.begin(); it != inspectors_.end();) {
+    (*it)->tick(now);
+    if ((*it)->closed()) {
+      release_pointers(**it);
+      it = inspectors_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   if (library_) library_->tick(now);
   if (library_ && browser_) {
     if (browser_closing_ && browser_opacity() <= 0.0) {
@@ -1337,23 +1568,82 @@ void Editor::start_envelope_freezer() {
   });
 }
 
-void Editor::show_envelope_freezer() {
+double Editor::freezer_beat() const {
+  return ctx_.live ? ctx_.live->freeze_slider_beat.load(std::memory_order_relaxed) : 0.0;
+}
+void Editor::set_freezer_beat(double beats) {
+  if (ctx_.live)
+    ctx_.live->freeze_slider_beat.store(static_cast<float>(std::clamp(beats, 0.0, kEnvelopeOverrideBeats)),
+                                        std::memory_order_relaxed);
+}
+
+void Editor::show_envelope_freezer(int note) {
   if (!ctx_.live) return;
-  ctx_.live->freeze_capture.store(0);
+  const auto* saved = freeze_of(preset_, note);
+  if (saved) set_freezer_beat(saved->beat);
+  ctx_.live->freeze_capture.store(saved ? pack_freeze_capture(note, static_cast<float>(freezer_beat())) : 0);
   ctx_.live->freeze_rejected_note.store(-1);
   ctx_.live->freeze_audition_mode.store(0);
   ctx_.live->freeze_setup.store(2, std::memory_order_release);
   show_dialog(std::make_unique<FreezeWizardDialog>(*this, size_));
 }
 
+void Editor::start_pitch_baker() {
+  if (!ctx_.live) return;
+  defer([this] {
+    if (!dialog_ || dialog_->id != "zaag.tools.dialog" || !ctx_.live) return;
+    show_pitch_baker();
+  });
+}
+
+void Editor::show_pitch_baker() {
+  if (!ctx_.live) return;
+  ctx_.live->freeze_setup.store(0);
+  BakeBlock draft = block_of(preset_);
+  if (bake_block_problem(preset_, draft)) draft = default_bake_block(preset_);
+  ctx_.live->bake_preview.store(draft.anchor);
+  ctx_.live->bake_preview_below.store(draft.below);
+  ctx_.live->bake_preview_above.store(draft.above);
+  show_dialog(std::make_unique<PitchBakeDialog>(*this, size_));
+}
+
+BakeBlock Editor::pitch_baker_draft() const {
+  BakeBlock draft;
+  if (!ctx_.live) return draft;
+  draft.anchor = ctx_.live->bake_preview.load();
+  draft.below = ctx_.live->bake_preview_below.load();
+  draft.above = ctx_.live->bake_preview_above.load();
+  return draft;
+}
+
+std::string Editor::set_pitch_baker_draft(const BakeBlock& block) {
+  if (const char* problem = bake_block_problem(preset_, block)) return problem;
+  if (!ctx_.live) return "";
+  ctx_.live->bake_preview.store(block.anchor);
+  ctx_.live->bake_preview_below.store(block.below);
+  ctx_.live->bake_preview_above.store(block.above);
+  return "";
+}
+
 void Editor::close_zaag_tools(bool commit) {
   if (!ctx_.live) return;
+  if (dialog_ && dialog_->id == "zaag.baker.dialog") {
+    if (commit) {
+      const BakeBlock keys = pitch_baker_draft();
+      if (!bake_block_problem(preset_, keys))
+        send(Edit::of(EditKind::PitchBake, keys.anchor, keys.below, static_cast<float>(keys.above)));
+    }
+    // The preview stays until the dialog is gone, so a held key is not cut short.
+    dialog_close_requested_ = true;
+    return;
+  }
   if (commit) {
     const auto capture = ctx_.live->freeze_capture.load(std::memory_order_acquire);
     if (!capture) return;
     const int key = freeze_capture_note(capture);
-    const float beat = freeze_capture_beat(capture);
-    if (!freeze_note_assignable(preset_, key) || !std::isfinite(beat) || beat < 0) return;
+    // Capturing chooses the key. The slider can still be adjusted after that key is released.
+    const float beat = static_cast<float>(freezer_beat());
+    if (!freeze_can_assign(preset_, key) || !std::isfinite(beat) || beat < 0) return;
     send(Edit::of(EditKind::EnvelopeFreeze, key, 0, beat));
   }
   ctx_.live->freeze_setup.store(0);
@@ -1391,6 +1681,7 @@ Component* Editor::hover_target(double x, double y) const {
   if (menu_ && !menu_->closing()) return menu_->hit(x, y) ? menu_.get() : nullptr;
   if (browser_) return topmost(*browser_, x, y);
   if (special_assignment_popup_ && special_assignment_popup_->hit(x, y)) return topmost(*special_assignment_popup_, x, y);
+  if (LinkInspector* in = inspector_at(x, y)) return in;
   if (popover_) return popover_->hit(x, y) ? topmost(*popover_, x, y) : nullptr;
   if (bar_ && bar_->hit(x, y)) return topmost(*bar_, x, y);
   return topmost(*overlay_root(), x, y, link_env_ >= 0 && !settings_open_);
@@ -1480,7 +1771,24 @@ void Editor::press(double x, double y, MouseButton button, bool shift, bool ctrl
     set_settings_open(false);
     return;
   }
+  if (LinkInspector* hit = inspector_at(x, y)) {
+    // Only one value is typed into at a time, and the one clicked comes to the front.
+    for (const auto& in : inspectors_)
+      if (in.get() != hit && in->editing()) in->cancel_edit();
+    raise_inspector(hit);
+    captured_ = offer_press(*hit, e);
+    captured_button_ = button;
+    return;
+  }
+  {
+    const std::size_t before = inspectors_.size();
+    close_unpinned_inspectors();
+    // A click elsewhere takes down the unpinned ones, and goes no further. Pinned ones stay,
+    // and let the click through. A right click goes on, to open another inspector.
+    if (inspectors_.size() != before && button == MouseButton::Left) return;
+  }
   menu_opened_ = false;
+  if (button == MouseButton::Right && link_env_ < 0 && !popover_ && !settings_open_ && open_inspector(x, y)) return;
   Component* taker = nullptr;
   if (popover_) {
     if (!popover_->hit(x, y)) {
@@ -1518,6 +1826,18 @@ void Editor::press(double x, double y, MouseButton button, bool shift, bool ctrl
   }
   finish_popover();
   if (rebuild_wanted_) rebuild();
+}
+
+void Editor::drag_baked_key(int pitch) {
+  const BakeBlock block = block_of(preset());
+  if (!host_ || !ctx_.bake_snapshot || !block.has(pitch)) return;
+  auto audio = ctx_.bake_snapshot(preset(), block);
+  const int slot = pitch - block.anchor + dsp::kBakeMaxReach;
+  if (!audio || slot < 0 || slot >= dsp::kBakeSlots || !audio->keys[slot]) {
+    set_note("Baked sample is not ready yet.");
+    return;
+  }
+  host_->drag_baked_key(pitch, std::move(audio), slot);
 }
 
 void Editor::drag(double x, double y, bool shift, bool ctrl) {
@@ -1586,6 +1906,10 @@ void Editor::wheel(double x, double y, double steps, bool shift, bool ctrl, doub
     return;
   }
   const WheelEvent e{x, y, steps, shift, ctrl};
+  if (LinkInspector* in = inspector_at(x, y)) {
+    in->wheel(e);
+    return;
+  }
   if (popover_) {
     popover_->wheel(e);  // anywhere: it sets the strength
     return;
@@ -1753,6 +2077,79 @@ void Editor::finish_popover() {
   if (!again) stop_linking();
 }
 
+bool Editor::open_inspector(double x, double y) {
+  if (dialog_ || browser_ || menu_open() || macro_start_) return false;
+  Component* under = topmost(*overlay_root(), x, y);
+  std::vector<LinkTarget> found;
+  if (const auto* knob = dynamic_cast<const Knob*>(under)) knob->link_targets(found);
+  else if (const auto* slider = dynamic_cast<const Slider*>(under)) slider->link_targets(found);
+  std::vector<int> params;
+  std::string name;
+  for (const LinkTarget& t : found) {
+    if (!t.valid) continue;
+    if (name.empty()) name = t.name;
+    params.insert(params.end(), t.params.begin(), t.params.end());
+  }
+  if (params.empty()) return false;
+  return open_link_inspector(name, std::move(params), x, y);
+}
+
+bool Editor::open_link_inspector(const std::string& name, std::vector<int> targets, double x, double y) {
+  if (dialog_ || browser_ || macro_start_) return false;
+  close_unpinned_inspectors();  // a pinned one stays beside the new one
+  auto next = std::make_unique<LinkInspector>(*this, name, std::move(targets), -1, x, y, size_, now_);
+  if (next->closed()) return false;  // nothing moves it
+  if (hovered_) hovered_->leave();
+  hovered_ = nullptr;
+  inspectors_.push_back(std::move(next));
+  return true;
+}
+
+void Editor::open_macro_inspector(int macro, double x, double y) {
+  if (macro < 0 || macro >= kModSources || !preset_.macro[macro] || dialog_ || browser_ || macro_start_) return;
+  close_unpinned_inspectors();
+  auto next = std::make_unique<LinkInspector>(*this, std::string(), std::vector<int>{}, macro, x, y, size_, now_);
+  if (next->closed()) return;
+  if (hovered_) hovered_->leave();
+  hovered_ = nullptr;
+  inspectors_.push_back(std::move(next));
+}
+
+LinkInspector* Editor::inspector_at(double x, double y) const {
+  for (auto it = inspectors_.rbegin(); it != inspectors_.rend(); ++it)
+    if ((*it)->hit(x, y)) return it->get();
+  return nullptr;
+}
+
+void Editor::raise_inspector(LinkInspector* inspector) {
+  const auto found = std::find_if(inspectors_.begin(), inspectors_.end(),
+                                  [inspector](const auto& in) { return in.get() == inspector; });
+  if (found == inspectors_.end() || found + 1 == inspectors_.end()) return;
+  std::rotate(found, found + 1, inspectors_.end());
+}
+
+void Editor::close_inspector() {
+  for (const auto& in : inspectors_) release_pointers(*in);
+  inspectors_.clear();
+}
+
+void Editor::close_unpinned_inspectors() {
+  for (auto it = inspectors_.begin(); it != inspectors_.end();) {
+    if ((*it)->pinned()) {
+      ++it;
+      continue;
+    }
+    release_pointers(**it);
+    it = inspectors_.erase(it);
+  }
+}
+
+void Editor::close_top_inspector() {
+  if (inspectors_.empty()) return;
+  release_pointers(*inspectors_.back());
+  inspectors_.pop_back();
+}
+
 void Editor::close_popover() {
   if (!popover_) return;
   popover_->commit();
@@ -1761,7 +2158,8 @@ void Editor::close_popover() {
 
 bool Editor::escape() {
   if (dialog_) {
-    if (dialog_->id == "zaag.tools.dialog" || dialog_->id == "zaag.freezer.dialog") close_zaag_tools(false);
+    if (dialog_->id == "zaag.tools.dialog" || dialog_->id == "zaag.freezer.dialog" || dialog_->id == "zaag.baker.dialog")
+      close_zaag_tools(false);
     if (auto* modal = dynamic_cast<Modal*>(dialog_.get())) modal->close(now_);
     else drop_dialog();
     return true;
@@ -1780,6 +2178,12 @@ bool Editor::escape() {
     if (browser_closing_) return true;
     // One thing at a time: a form, a search, a selection, then the browser itself.
     if (!library_->escape()) drop_browser();
+    return true;
+  }
+  if (!inspectors_.empty()) {
+    for (auto it = inspectors_.rbegin(); it != inspectors_.rend(); ++it)
+      if ((*it)->cancel_edit()) return true;  // Esc first drops a value being typed
+    close_top_inspector();
     return true;
   }
   if (popover_) {
@@ -2009,7 +2413,10 @@ void Editor::draw(Renderer& r, const Skin& skin, bool live_only) {
   const bool draft = skin.images.empty() || !(skin.size == size_) || custom_split;
   const Painter p{r, skin, draft};
   const Theme& t = skin.theme;
-  live_only = live_only && !settings_open_ && !menu_ && !dialog_ && !browser_ && !special_assignment_popup_ && link_env_ < 0;
+  // The inspector spans several independently clipped widgets. Draw the complete frame while
+  // it is open; redrawing just those widgets can leave stale strips through the overlay.
+  live_only = live_only && !settings_open_ && !menu_ && !dialog_ && !browser_ && !special_assignment_popup_ &&
+              inspectors_.empty() && link_env_ < 0;
   // A tooltip can reach across the edge of a moving area, where a clipped repaint would not
   // be pixel-exact: paint everything while one shows.
   if (live_only) walk_shown(*root_, [&](Component& c, const Rect*) { live_only = live_only && !c.overlaying(); });
@@ -2066,6 +2473,7 @@ void Editor::draw(Renderer& r, const Skin& skin, bool live_only) {
     if (popover_->progress() > 0.35)
       for (const auto& child : popover_->children()) walk(*child, [&](Component& c) { c.paint(p); });
   }
+  for (const auto& in : inspectors_) in->paint(p);
   if (special_assignment_popup_ && !dialog_ && !menu_ && !browser_) paint_tree(*special_assignment_popup_, p, nullptr);
   if (browser_) {
     const double opacity = browser_opacity();
@@ -2106,6 +2514,7 @@ uint64_t Editor::signature() const {
     if (bar_) walk(*bar_, [&](Component& c) { c.hash(h); });
     if (popover_) walk(*popover_, [&](Component& c) { c.hash(h); });
   }
+  for (const auto& in : inspectors_) in->hash(h);
   return h.value();
 }
 
@@ -2113,6 +2522,7 @@ uint64_t Editor::live_signature() const {
   Hash h;
   if (browser_) return h.value();  // nothing moving shows through the browser
   walk_shown(*root_, [&](Component& c, const Rect*) { c.live_hash(h); });
+  for (const auto& in : inspectors_) in->live_hash(h);
   return h.value();
 }
 

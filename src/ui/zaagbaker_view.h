@@ -105,6 +105,7 @@ class ZaagBakerView : public Steinberg::FObject, public Steinberg::IPlugView, pr
   std::string take_copy() { return std::exchange(copy_, {}); }
 #if defined(_WIN32)
   bool holds_keys_ = false;  // the window procedure took the keyboard for that
+  void start_pending_file_drag();
 #endif
   // Host UI thread: asks the host for a size that is waiting to be asked for.
   void on_host_timer();
@@ -122,6 +123,7 @@ class ZaagBakerView : public Steinberg::FObject, public Steinberg::IPlugView, pr
   void resize_finished() override;
   void open_url(const std::string& url) override;
   void copy_text(const std::string& text) override;
+  void drag_baked_key(int pitch, std::shared_ptr<const dsp::BakeAudio> audio, int slot) override;
   bool repeated(const KeyEvent& e, bool from_host);
   // Saves the settings and bakes the skin for them (and caches it).
   void commit_settings();
@@ -172,6 +174,8 @@ class ZaagBakerView : public Steinberg::FObject, public Steinberg::IPlugView, pr
   std::mutex keys_mutex_;
   std::vector<KeyEvent> host_keys_;  // host thread -> frame thread (onKeyDown)
   std::string copy_;
+  int drag_pitch_ = -1, drag_slot_ = -1;
+  std::shared_ptr<const dsp::BakeAudio> drag_audio_;
   struct Pressed {
     Key key = Key::Nothing;
     char32_t ch = 0;

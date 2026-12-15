@@ -15,6 +15,12 @@
 namespace zaagbaker::ui {
 using namespace Steinberg;
 
+void ZaagBakerView::drag_baked_key(int pitch, std::shared_ptr<const dsp::BakeAudio> audio, int slot) {
+  drag_pitch_ = pitch;
+  drag_slot_ = slot;
+  drag_audio_ = std::move(audio);
+}
+
 namespace {
 
 using Clock = std::chrono::steady_clock;

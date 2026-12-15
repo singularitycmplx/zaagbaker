@@ -1,11 +1,13 @@
 // A piano along the bottom of the editor: it shows the keys the synth holds down, and a key
 // that is pressed plays its note until it is released (dragging across keys plays them one after
-// another).
+// another). Ctrl-drag on a baked key exports its sample without playing a note.
 #pragma once
 
+#include <array>
 #include <string>
 #include <vector>
 
+#include "rack/pitch_bake.h"
 #include "ui/component.h"
 #include "ui/editor_model.h"
 
@@ -34,7 +36,7 @@ class Piano : public Component {
   void cancel() override;
   void scene(StaticScene& s) const override { s.panels.push_back(bounds_); }
   void paint(const Painter& p) override;
-  void hash(Hash& h) const override { h.add(held_).add(hovered_); }
+  void hash(Hash& h) const override { h.add(held_).add(hovered_).add(drag_origin_); }
   void live_hash(Hash& h) const override;
   void live_rects(std::vector<Rect>& out) const override { out.push_back(bounds_); }
   void tick(double now) override;
@@ -55,6 +57,18 @@ class Piano : public Component {
   double random();  // 0..1, from a fixed sequence (the sparks need no real randomness)
   void paint_dot(const Painter& p) const;
 
+  // While the pitch baker's samples are made again its keys fill from the bottom, each as far as
+  // its own sample is, under a band of light that crosses the block. A finished key flashes.
+  double bake_presence_ = 0.0;  // fades the whole effect in and out
+  std::array<double, dsp::kBakeSlots> bake_fill_{}, bake_flash_{};
+  std::array<bool, dsp::kBakeSlots> bake_done_{};
+  bool bake_animating_ = false;
+  BakeBlock bake_draft() const;  // the keys the wizard is showing, or none
+  BakeBlock bake_block() const;  // the keys drawn: the draft, else the preset's
+  void tick_bake(double dt);
+  void paint_bake_key(const Painter& p, int pitch, const Rect& key, bool black) const;
+  void paint_bake_rail(const Painter& p) const;
+
   bool down(int pitch) const;  // held by the pointer, or by the synth
   Rect key_rect(int pitch) const;
   int key_at(double x, double y) const;
@@ -63,6 +77,8 @@ class Piano : public Component {
 
   EditorModel& model_;
   int held_ = -1;
+  int drag_origin_ = -1;
+  double drag_x_ = 0.0, drag_y_ = 0.0;
 };
 
 }  // namespace zaagbaker::ui

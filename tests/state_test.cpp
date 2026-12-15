@@ -353,6 +353,25 @@ void test_legacy_states() {
     legacy::sanitize(loaded, kPresets[i]);
     check_valid(legacy::from_preset(loaded), "GZ2 conversion" + preset_name(i));
   }
+  // MULTI PEAK settings round trip, and an older five-peak state keeps its five peaks.
+  PresetData multi = kPresets[0];
+  multi.eq[0].type = 6;
+  multi.eq[0].peaks = 7;
+  multi.eq[0].spread_mode = 1;
+  multi.eq[0].spread_dir = 0;
+  const auto multi_bytes = legacy::write_state(multi);
+  PresetData multi_back = kPresets[0];
+  check(legacy::read_state(multi_back, multi_bytes.data(), multi_bytes.size()) && multi_back.eq[0].peaks == 7 &&
+            multi_back.eq[0].spread_mode == 1 && multi_back.eq[0].spread_dir == 0,
+        "MULTI PEAK settings round trip");
+  PresetData five = kPresets[0];
+  five.eq[0].type = 6;
+  five.eq[0].peaks = 5;
+  const auto five_v5 = legacy::write_state(five, 5);
+  PresetData five_back = kPresets[0];
+  check(legacy::read_state(five_back, five_v5.data(), five_v5.size()) && five_back.eq[0].peaks == 5,
+        "an older five-peak state loads as five peaks");
+
   PresetData p = kPresets[0];
   const auto good = legacy::write_state(p);
   for (const std::size_t size : {std::size_t{0}, std::size_t{10}, good.size() - 1, good.size() + 1}) {
@@ -814,6 +833,97 @@ void test_modulation() {
   check(!band_moves(p, eq, 0) && !band_under_modulation(p, eq, 0, env).enabled, "a removed band");
 }
 
+// A route's floor and curve, a macro's depth and manual position: the maths, the edits and the file.
+void test_route_range() {
+  Patch p = fixture_patch(0);
+  for (auto& e : p.env) e.enabled = true;
+  const int t = target_key(legacy::kUidMainEq, 10);
+  RouteData r = make_route(1, t, LinkMode::Up, 0.5f);
+  check(route_min(r) == 0.0f && route_max(r) == 0.5f, "a plain route runs from nothing to its amount");
+  r.lo = -0.25f;
+  check(route_min(r) == -0.25f && route_max(r) == 0.25f, "a floor moves both ends");
+  check(route_offset(p, r, 0.0f) == -0.25f && route_offset(p, r, 1.0f) == 0.25f && route_live(r), "the ends are met");
+  const RouteData mid = make_route(1, t, LinkMode::Center, 0.5f);
+  check(route_min(mid) == -0.25f && route_max(mid) == 0.25f, "a centered route is the same range");
+  RouteData flat = make_route(1, t, LinkMode::Up, 0.0f);
+  check(!route_live(flat), "an empty route does nothing");
+  flat.lo = 0.1f;
+  check(route_live(flat) && route_offset(p, flat, 0.7f) == 0.1f, "a floor alone still moves the setting");
+  RouteData late = make_route(1, t, LinkMode::Up, 1.0f), early = late;
+  late.curve = 0.5f;
+  early.curve = -0.5f;
+  check(route_offset(p, late, 0.5f) < 0.5f && route_offset(p, early, 0.5f) > 0.5f, "the curve bends late and early");
+  check(route_offset(p, late, 0.0f) == 0.0f && std::fabs(route_offset(p, late, 1.0f) - 1.0f) < 1e-6f, "but keeps the ends");
+
+  // Edits: set one route, remove it.
+  Patch q = fixture_patch(0);
+  EnvLinks links;
+  links.count = 1;
+  links.routes[0] = make_route(1, t, LinkMode::Up, 0.5f);
+  write_links(q, 1, links);
+  const int before = q.route_count;
+  RouteData tuned = read_links(q, 1).routes[0];
+  tuned.lo = -0.5f;
+  tuned.curve = 0.25f;
+  apply_edit(q, Edit::of_route(tuned));
+  const RouteData got = read_links(q, 1).routes[0];
+  check(got.lo == -0.5f && got.curve == 0.25f && got.amount == 0.5f && q.route_count == before, "RouteSet tunes in place");
+  RouteData wild = tuned;
+  wild.lo = std::numeric_limits<float>::quiet_NaN();
+  wild.curve = 9.0f;
+  apply_edit(q, Edit::of_route(wild));
+  check(read_links(q, 1).routes[0].lo == 0.0f && read_links(q, 1).routes[0].curve == 1.0f, "wild numbers are brought into range");
+  // The file keeps them.
+  apply_edit(q, Edit::of_route(tuned));
+  const int macro = free_mod_slot(q);
+  apply_edit(q, Edit::of(EditKind::ModAdd, macro, 1));
+  check(macro >= 0 && has_mod(q, macro) && q.macro[macro], "a macro was added");
+  apply_edit(q, Edit::of(EditKind::MacroTune, macro, 0, 0.5f));
+  apply_edit(q, Edit::of(EditKind::MacroTune, macro, 1, 0.75f));
+  apply_edit(q, Edit::of(EditKind::MacroTune, macro, 2, 1.0f));
+  apply_edit(q, Edit::of(EditKind::MacroTune, macro, 0, 9.0f));
+  check(q.macro_tune[macro].depth == kMacroMaxDepth, "the depth is bounded");
+  apply_edit(q, Edit::of(EditKind::MacroTune, macro, 0, 0.5f));
+  const std::vector<uint8_t> bytes = write_patch(q);
+  Patch back = fixture_patch(0);
+  check(read_patch(back, bytes.data(), bytes.size()), "a patch with a floor and a macro tune loads");
+  const RouteData loaded = read_links(back, 1).routes[0];
+  check(loaded.lo == -0.5f && loaded.curve == 0.25f, "the floor and curve are kept");
+  const MacroTune tune = back.macro_tune[macro];
+  check(tune.depth == 0.5f && tune.position == 0.75f && tune.manual, "the macro's depth and position are kept");
+  {
+    // (A new modulator's unused envelope points are tidied by the first load, so compare the second.)
+    const std::vector<uint8_t> second = write_patch(back);
+    Patch third = fixture_patch(0);
+    check(read_patch(third, second.data(), second.size()) && write_patch(third) == second, "and write back the same");
+  }
+  Patch plain = fixture_patch(0);
+  const std::vector<uint8_t> plain_bytes = write_patch(plain);
+  Patch again = fixture_patch(0);
+  check(read_patch(again, plain_bytes.data(), plain_bytes.size()) && write_patch(again) == plain_bytes,
+        "a patch without any is the same bytes as before");
+  // A macro at half depth moves half as far; manual is seen as moving by modulation_now.
+  Patch m = q;
+  RouteData mr = make_route(macro, t, LinkMode::Up, 1.0f);
+  m.route_count = 0;
+  m.routes[m.route_count++] = mr;
+  m.macro_tune[macro].depth = 0.5f;
+  check(route_offset(m, mr, 1.0f) == 0.5f, "depth scales a macro");
+  m.macro_tune[macro].depth = -1.0f;
+  check(route_offset(m, mr, 1.0f) == -1.0f, "and a negative depth inverts it");
+  LiveState live;
+  float env[kModSources];
+  for (float& v : env) v = kModIdle;
+  m.macro_tune[macro].manual = true;
+  live.env_value[macro].store(0.4f);
+  check(modulation_now(m, &live, env) && env[macro] == 0.4f, "a macro on manual moves with no note");
+  m.macro_tune[macro].manual = false;
+  check(!modulation_now(m, &live, env), "and not when it is on auto");
+  // Removing.
+  apply_edit(q, Edit::remove_route(1, t));
+  check(read_links(q, 1).count == 0, "RouteSet removes");
+}
+
 void test_links() {
   Patch p = fixture_patch(0);
   for (auto& e : p.env) e.enabled = true;
@@ -839,7 +949,7 @@ void test_links() {
     write_links(q, env, read_links(q, env));
     for (int other = 0; other < kModSources; ++other) {
       const EnvLinks a = read_links(f, other), b = read_links(q, other);
-      check(a.count == b.count && std::memcmp(a.routes, b.routes, sizeof(RouteData) * a.count) == 0,
+      check(a.count == b.count && std::equal(a.routes, a.routes + a.count, b.routes),
             "rewriting links changes nothing");
     }
     EnvLinks full;
@@ -967,6 +1077,7 @@ int main() {
   test_segments();
   test_modulation();
   test_links();
+  test_route_range();
   std::printf(failures == 0 ? "state ALL OK\n" : "%d state FAILURE(S)\n", failures);
   return failures == 0 ? 0 : 1;
 }

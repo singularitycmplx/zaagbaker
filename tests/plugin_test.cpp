@@ -27,6 +27,8 @@
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
 #include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
 
 #include "rack/legacy.h"
 #include "rack/patch_io.h"
@@ -103,6 +105,33 @@ struct LatencyHandler : IComponentHandler {
     if (flags & kLatencyChanged) ++restarts;
     return kResultOk;
   }
+};
+
+// One pitch bend automation queue, sent with a block.
+struct BendQueue : IParamValueQueue {
+  ParamID id = 0;
+  ParamValue value = 0.5;
+  ParamID PLUGIN_API getParameterId() override { return id; }
+  int32 PLUGIN_API getPointCount() override { return 1; }
+  tresult PLUGIN_API getPoint(int32 i, int32& offset, ParamValue& out) override {
+    if (i != 0) return kResultFalse;
+    offset = 0;
+    out = value;
+    return kResultOk;
+  }
+  tresult PLUGIN_API addPoint(int32, ParamValue, int32&) override { return kResultFalse; }
+  tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; }
+  uint32 PLUGIN_API addRef() override { return 1; }
+  uint32 PLUGIN_API release() override { return 1; }
+};
+struct BendChanges : IParameterChanges {
+  BendQueue queue;
+  int32 PLUGIN_API getParameterCount() override { return 1; }
+  IParamValueQueue* PLUGIN_API getParameterData(int32 i) override { return i == 0 ? &queue : nullptr; }
+  IParamValueQueue* PLUGIN_API addParameterData(const ParamID&, int32&) override { return nullptr; }
+  tresult PLUGIN_API queryInterface(const TUID, void** o) override { *o = nullptr; return kNoInterface; }
+  uint32 PLUGIN_API addRef() override { return 1; }
+  uint32 PLUGIN_API release() override { return 1; }
 };
 
 constexpr int32 kMagicCurrent = 0x395A4730, kMagic4 = 0x345A4730, kMagic3 = 0x335A4730, kMagic2 = 0x325A4730;
@@ -223,6 +252,39 @@ struct Plugin {
       context.state = ProcessContext::kTempoValid | ProcessContext::kProjectTimeMusicValid;
       context.tempo = 160.0;
       if (stopped_context) data.processContext = &context;
+      processor->process(data);
+      out.insert(out.end(), left, left + 256);
+    }
+    return out;
+  }
+  // Blocks of audio with a held note and a pitch bend sent every block (0.5 is centred).
+  std::vector<float> render_bend(int blocks, double bend, int pitch = 65) {
+    std::vector<float> out;
+    for (int b = 0; b < blocks; ++b) {
+      float left[256] = {}, right[256] = {};
+      float* channels[2] = {left, right};
+      AudioBusBuffers bus;
+      bus.numChannels = 2;
+      bus.channelBuffers32 = channels;
+      Events events;
+      if (b == 0) {
+        Event e{};
+        e.type = Event::kNoteOnEvent;
+        e.noteOn.pitch = static_cast<int16>(pitch);
+        e.noteOn.velocity = 1.0f;
+        events.addEvent(e);
+      }
+      BendChanges changes;
+      changes.queue.id = static_cast<ParamID>(kParamPitchBend);
+      changes.queue.value = bend;
+      ProcessData data{};
+      data.processMode = kOffline;
+      data.symbolicSampleSize = kSample32;
+      data.numSamples = 256;
+      data.numOutputs = 1;
+      data.outputs = &bus;
+      data.inputEvents = &events;
+      data.inputParameterChanges = &changes;
       processor->process(data);
       out.insert(out.end(), left, left + 256);
     }
@@ -532,6 +594,35 @@ void test_master_pitch(IPluginFactory* f) {
   check(settings[0] == 22 && settings[1] == 0 && settings[2] == 1400 && settings[3] == -3,
         "all master pitch settings survive save");
   check(configured.render(120) != advanced.render(120), "saved master pitch settings reach the audio processor");
+  // GLD1 precedes the optional LEG1 record, so the last word isn't necessarily the glide time.
+  auto glide_offset = [](const Stream& stream) {
+    for (const std::size_t tail : {8u, 16u}) {
+      if (stream.data.size() < tail) continue;
+      const auto at = stream.data.size() - tail;
+      int32 tag = 0;
+      std::memcpy(&tag, stream.data.data() + at, sizeof tag);
+      if (tag == 0x31444c47) return at + sizeof tag;
+    }
+    return stream.data.size();
+  };
+  auto glide_of = [&](const Stream& stream) {
+    float ms = -1.0f;
+    const auto at = glide_offset(stream);
+    if (at + sizeof ms <= stream.data.size()) std::memcpy(&ms, stream.data.data() + at, sizeof ms);
+    return ms;
+  };
+  check(glide_of(settings_saved) == 0.0f, "states without a glide time load with no glide");
+  Stream glide_state = settings_saved;
+  const float glide_ms = 250.0f;
+  const auto at = glide_offset(glide_state);
+  if (at + sizeof glide_ms <= glide_state.data.size())
+    std::memcpy(glide_state.data.data() + at, &glide_ms, sizeof glide_ms);
+  glide_state.at = 0;
+  Plugin gliding(f);
+  check(gliding.component->setState(&glide_state) == kResultOk, "a state with a glide time loads");
+  Stream glide_saved;
+  gliding.component->getState(&glide_saved);
+  check(glide_of(glide_saved) == glide_ms, "the glide time survives state save");
   Plugin mapped_key(f);
   check(mapped_key.load(state(false, 0.0f)), "default key mapping state loads");
   const auto mapped_audio = mapped_key.render(120, true, 84);
@@ -541,6 +632,32 @@ void test_master_pitch(IPluginFactory* f) {
   check(std::any_of(normal_audio.begin(), normal_audio.end(), [](float v) { return v != 0.0f; }),
         "the same key plays normally with mapping off");
   check(plain.saved() == bytes && tuned.saved() == bytes, "the patch itself is unchanged by the master pitch");
+}
+
+// MIDI pitch bend: the host asks the plugin which parameter receives it, and moving that parameter
+// moves the audio. The editor does not show it.
+void test_pitch_bend(IPluginFactory* f) {
+  constexpr int kPreset = 0;
+  Plugin plugin(f);
+  plugin.load(state_of(kPreset, kPresets[kPreset]));
+  IMidiMapping* mapping = nullptr;
+  check(plugin.controller->queryInterface(IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk,
+        "the plugin exposes IMidiMapping");
+  ParamID id = -1;
+  check(mapping && mapping->getMidiControllerAssignment(0, 0, ControllerNumbers::kPitchBend, id) == kResultTrue,
+        "MIDI pitch bend maps to a parameter");
+  check(id == kParamPitchBend, "pitch bend uses the plugin's own parameter");
+  ParamID other = -1;
+  check(mapping && mapping->getMidiControllerAssignment(0, 0, ControllerNumbers::kCtrlVolume, other) == kResultFalse,
+        "other MIDI controllers stay unmapped");
+  if (mapping) mapping->release();
+
+  const auto centred = plugin.render_bend(150, 0.5);
+  const auto bent = plugin.render_bend(150, 1.0);
+  check(centred != bent, "pitch bend changes the audio");
+  double energy = 0.0;
+  for (float v : bent) energy += v * v;
+  check(energy > 1.0, "the bent note makes sound");
 }
 
 void test_rack_pitch_latency(IPluginFactory* f) {
@@ -777,7 +894,7 @@ void test_live_editing(IPluginFactory* f) {
     button(false, dot.x + 8, dot.y, Button4);
     const Patch after_wheel = synth();
     check(find_module(after_wheel.rack, kEqUid)->eq.band[slot].q > q, "live: the wheel changes Q");
-    // The second menu item is FLAT BELL.
+    // The second menu item is MULTI PEAK.
     click(dot.x, dot.y, Button3);
     wait(300);
     const PopupMenu menu({std::vector<MenuItem>(std::size(kBandTypes) + 1)}, "t", dot.x, dot.y, {}, 0.0);
@@ -914,6 +1031,15 @@ void test_level_links(IPluginFactory* f) {
     ui::write_env(p, 1, e);  // the unused points follow the end, as a saved patch has them
   });
   changed("the level link removed", [](Patch& p) { write_links(p, 1, EnvLinks{}); });
+  changed("independent level endpoints", [](Patch& p) {
+    EnvLinks links = read_links(p, 1);
+    const int at = find_link(links, ui::osc_level_target(1));
+    if (at < 0) return;
+    links.routes[at].level_range = true;
+    links.routes[at].lo = 0.25f;
+    links.routes[at].amount = 0.375f;
+    write_links(p, 1, links);
+  });
   auto link = [](Patch& p, int env, LinkMode mode, float strength) {
     p.env[env].enabled = true;
     EnvLinks links = read_links(p, env);
@@ -962,6 +1088,7 @@ int main(int argc, char** argv) {
   test_level_links(factory);
   test_rack(factory);
   test_master_pitch(factory);
+  test_pitch_bend(factory);
   test_rack_pitch_latency(factory);
   test_live_editing(factory);
   factory->release();

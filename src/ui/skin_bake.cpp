@@ -166,9 +166,18 @@ struct Baker {
     Image small = downsample(back, kShrink);
     blur(small, std::max(1, device(22.0 / kShrink, s)));
     const Image frosted = upsample(small, back.w, back.h);
-    Vars loaf;
-    loaf.set("secondary", t.secondary);
-    skin.images["logo/loaf"] = render_asset("loaf", loaf, 155, 59.36, s);
+    // The wordmark is one piece of artwork, so it keeps its own colours and its aspect ratio.
+    const Image logo = [&] {
+      int sw = 0, sh = 0;
+      if (!png_size("logo", &sw, &sh) || !sw || !sh) return Image();
+      constexpr double kBoxW = 155, kBoxH = 52;
+      double w = kBoxW, h = w * sh / sw;
+      if (h > kBoxH) {
+        h = kBoxH;
+        w = h * sw / sh;
+      }
+      return render_png("logo", w, h, s);
+    }();
 
     for (const bool classic : build_layouts()) {
       layout.set_classic(classic);
@@ -187,11 +196,7 @@ struct Baker {
         }
         for (const Rect& r : scene.wells) place(img, "well", well_vars(r.w, r.h), r.x, r.y, r.w, r.h);
         // The classic logo is drawn by the header's decorate instead.
-        if (!classic) {
-          Vars logo;
-          logo.set("text", t.text).set("primary", t.primary).set("secondary", t.secondary).set("tertiary", t.tertiary);
-          place(img, "logo", logo, kLogoX, kLogoY, 155, 59.36);
-        }
+        if (!classic && !logo.empty()) composite(img, logo, device(kLogoX, s), device(kLogoY, s));
         add_grain(img);
         {
           cairo_surface_t* surf = cairo_image_surface_create_for_data(
@@ -484,6 +489,7 @@ std::shared_ptr<const Skin> bake_skin(const ThemeSpec& spec, int scale, Size siz
   Vars freezer;
   freezer.set("ink", t.text).set("well", t.well);
   skin->images["icon/envelope-freezer"] = render_asset("envelope-freezer", freezer, 96, 96, baker.s);
+  skin->images["icon/pitch-baker"] = render_asset("pitch-baker", freezer, 96, 96, baker.s);
   for (int i = 0; i < 16; ++i)
     baker.dot("dot/band/" + std::to_string(i), kBandDotRadius, t.band(i), kWhite, 0.55, true);
   for (int i = 0; i < 16; ++i) baker.ghost("dot/ghost/" + std::to_string(i), t.band(i));

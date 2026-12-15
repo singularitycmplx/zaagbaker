@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
   Editor editor(ctx);
   editor.tick(0.5);
   Patch patch{};
-  patch.freeze_note = 60; patch.freeze_beat = 1.55f; patch.ideal_note = 61;
+  patch.freezes[0].note = 60; patch.freezes[0].beat = 1.55f; patch.ideal_note = 61;
   const Theme theme = derive_theme(ThemeSpec{});
   Color color;
   if (!note_annotation_color(patch, theme, 60, -1, color) ||
@@ -76,11 +76,11 @@ int main(int argc, char** argv) {
   editor.press(button.x + button.w / 2, button.y + button.h / 2, MouseButton::Left, false, false, 2.0);
   editor.release(button.x + button.w / 2, button.y + button.h / 2, MouseButton::Left);
   editor.tick(2.1);
-  if (editor.preset().freeze_note != -1 || editor.find("special.assignment.popup")) return 4;
+  if (editor.preset().freezes[0].note != -1 || editor.find("special.assignment.popup")) return 4;
   const auto saved = zaagbaker::fxp::decode(zaagbaker::fxp::encode(editor.preset(), 0));
-  if (!saved || saved->patch.freeze_note != -1) return 13;
+  if (!saved || saved->patch.freezes[0].note != -1) return 13;
   bool removed = false;
-  edits->drain([&](const Edit& e) { if (e.kind == EditKind::EnvelopeFreeze && e.uid == -1) removed = true; });
+  edits->drain([&](const Edit& e) { if (e.kind == EditKind::EnvelopeFreeze && e.index == 1 && e.uid == 60) removed = true; });
   if (!removed) return 5;
   editor.press(key.x + key.w / 2, key.y + key.h - 4, MouseButton::Left, false, false, 3.0);
   editor.release(key.x + key.w / 2, key.y + key.h - 4, MouseButton::Left);
@@ -99,20 +99,14 @@ int main(int argc, char** argv) {
   editor.tick(5.1);
   if (!editor.find("zaag.freezer.dialog") || live->freeze_setup.load() != 2) return 8;
   editor.escape();
-  if (editor.preset().freeze_note != 60) return 9;  // cancel keeps the previous assignment
+  if (editor.preset().freezes[0].note != 60) return 9;  // cancel keeps the previous assignment
   editor.tick(6.0);
   editor.tick(7.0);
-  patch.freeze_note = 20;  // not represented on the on-screen keyboard
+  patch.freezes[0].note = 20;  // not represented on the on-screen keyboard
   editor.set_patch(patch);
   editor.open_zaag_tools();
   editor.tick(8.0);
-  if (!editor.find("zaag.tools.assignment.20")) return 10;
-  auto* remove_offscreen = editor.find("special.assignment.remove");
-  if (!remove_offscreen) return 11;
-  const Rect offscreen_button = remove_offscreen->bounds();
-  editor.press(offscreen_button.x + 40, offscreen_button.y + 14, MouseButton::Left, false, false, 9.0);
-  editor.release(offscreen_button.x + 40, offscreen_button.y + 14, MouseButton::Left);
-  editor.tick(9.1);
-  if (editor.preset().freeze_note != -1) return 12;
+  // The menu lists no assignments, whatever keys they sit on.
+  if (!editor.find("zaag.tools.dialog") || editor.find("zaag.tools.assignment.20")) return 10;
   return 0;
 }

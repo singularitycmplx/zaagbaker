@@ -3,11 +3,12 @@
 #pragma once
 #include "ui/component.h"
 #include "rack/patch.h"
+#include "rack/pitch_bake.h"
 
 namespace zaagbaker::ui {
 class EditorModel;
 
-enum class SpecialAssignmentKind { EnvelopeFreeze };
+enum class SpecialAssignmentKind { EnvelopeFreeze, PitchBake };
 struct SpecialAssignment {
   SpecialAssignmentKind kind;
   int note;
@@ -29,6 +30,8 @@ class SpecialAssignmentProvider {
 bool special_assignment_at(const Patch& patch, int note, SpecialAssignment& out);
 const SpecialAssignmentProvider& special_assignment_provider(SpecialAssignmentKind kind);
 // Resolve both ideal-note and tool markers through the same keyboard annotation path.
-// preview_freeze_note is the candidate being auditioned, or -1 outside the wizard.
-bool note_annotation_color(const Patch& patch, const Theme& theme, int note, int preview_freeze_note, Color& color);
+// preview_freeze_note is the candidate being auditioned, or -1 outside its wizard; preview_bake is
+// the candidate keys, or none.
+bool note_annotation_color(const Patch& patch, const Theme& theme, int note, int preview_freeze_note, Color& color,
+                           const BakeBlock& preview_bake = {});
 }

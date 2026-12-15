@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "dsp.h"
+#include "dsp/chord_bank.h"
 #include "dsp/pitch_shift.h"
 #include "dsp/phase_pitch.h"
 #include "../../third_party/signalsmith-stretch/signalsmith-stretch.h"
@@ -58,6 +59,7 @@ struct Module {
   float mod[ui::kMaxModParams] = {};  // the routes' sums, per modulation target
   bool was_stereo = false;
   double fade = 1.0;  // 0: bypassed, 1: fully in
+  int note = -1;      // the MIDI note being played, or -1 before the first one
 
   virtual ~Module() = default;
   // Sets up for `d` at a sample rate, as on a preset change.
@@ -396,6 +398,13 @@ class MasterPitch {
     zero_ = 1.0;
   }
   void set(double semitones) { semitones_ = semitones; }
+  // A key-tracked note landed with no glide: move the whole stage there now.
+  void snap(double semitones) {
+    semitones_ = semitones;
+    zero_ = std::fabs(semitones_) < 1e-9 ? 1.0 : 0.0;
+    for (auto& c : ch_) c.snap(semitones);
+    last_semitones_ = 1e9;  // the next process call refreshes the advanced algorithm
+  }
   void set_algorithm(int algorithm) { algorithm_ = std::clamp(algorithm, 0, 2); }
   void settings(double grain, bool lock, double tonal_hz, double formants) {
     grain_ms_ = std::clamp(grain, 10.0, std::min(100.0, (latency_ - 2.0) * 2000.0 / sr_));
@@ -506,9 +515,51 @@ struct PitchShiftModule final : Module {
   }
 };
 
+// Resonant peaks at the notes of a chord, in every octave. With FOLLOW on, the root is the note
+// being played (the chord type stays); when no note has been played yet, or with FOLLOW off, it is
+// the ROOT setting. The last played root is kept after the note ends, so the sound rings out in tune.
+struct ChordResonatorModule final : Module {
+  dsp::ChordBank bank;
+  int followed = -1;  // pitch class of the last note played, or -1
+
+  // The root the chord is built on now.
+  int root_of(const ModuleData& d) {
+    if (d.p[ui::kChordFollow] >= 0.5f && note >= 0) followed = dsp::pitch_class(note);
+    if (d.p[ui::kChordFollow] >= 0.5f && followed >= 0) return followed;
+    return dsp::pitch_class(static_cast<int>(std::lround(d.p[ui::kChordRoot])));
+  }
+  void prepare(const ModuleData&, double sr) override { bank.prepare(sr); }
+  void reset(const ModuleData&, double) override {
+    bank.reset();
+    followed = -1;
+  }
+  void split() override { bank.split(); }
+  void process(const ModuleData& d, Frame& f) override {
+    const int root = root_of(d);
+    const int chord = dsp::clamp_chord(static_cast<int>(std::lround(d.p[ui::kChordParam])));
+    const int mask = dsp::sounding_mask(static_cast<int>(std::lround(d.p[ui::kChordMask])), chord,
+                                        d.p[ui::kChordFollow] >= 0.5f, root,
+                                        dsp::pitch_class(static_cast<int>(std::lround(d.p[ui::kChordRoot]))));
+    const int shape = d.p[ui::kChordShape] >= 0.5f ? 1 : 0;
+    const double waterfall = std::clamp(static_cast<double>(d.p[ui::kChordWaterfall]), 0.0, 50.0);
+    bank.set(root, chord, mask, value(d, ui::kChordLowCut), std::clamp(value(d, ui::kChordResonance) * 0.01, 0.0, 1.0),
+             dsp::db_to_lin(std::clamp(value(d, ui::kChordGain), -24.0, 24.0)), shape, waterfall);
+    const double mix = std::clamp(value(d, ui::kChordMix) * 0.01, 0.0, 1.0);
+    const double wet_l = bank.process(0, f.l);
+    f.l += mix * (wet_l - f.l);
+    if (f.stereo) {
+      const double wet_r = bank.process(1, f.r);
+      f.r += mix * (wet_r - f.r);
+    }
+  }
+};
+
 class Chain {
  public:
+  // The note being played (-1 for none); the modules that follow the pitch read it.
+  void set_note(int note) { note_ = note; }
   void set_gate_traces(ui::GateTrace* traces) { gate_traces_ = traces; }
+  void set_eq_taps(ui::LiveState::EqTap* taps) { eq_taps_ = taps; }
   Chain() {
     for (int t = 0; t < ui::kModuleTypes; ++t) {
       const ModuleType type = static_cast<ModuleType>(t);
@@ -562,6 +613,7 @@ class Chain {
 
   // The master pitch after the end of the path, for every preset.
   void set_master_pitch(double semitones) { master_.set(semitones); }
+  void snap_master_pitch(double semitones) { master_.snap(semitones); }
   void set_master_pitch_algorithm(int algorithm) { master_.set_algorithm(algorithm); }
   void set_master_pitch_settings(double grain, bool phase_lock, double tonality, double formants) {
     master_.settings(grain, phase_lock, tonality, formants);
@@ -613,6 +665,7 @@ class Chain {
         break;
       }
       case EditKind::Links:
+      case EditKind::RouteSet:
         route_eqs(true);
         want_control_ = true;
         break;
@@ -689,7 +742,25 @@ class Chain {
 
   void finish(Frame& f, double& left, double& right) {
     Path& now = path_[current_];
-    for (int i = 0; i < now.count; ++i) run(now.node[i], f);
+    int eq_slot = 0;
+    for (int i = 0; i < now.count; ++i) {
+      Node& node = now.node[i];
+      run(node, f);
+      // A module with a spectrum shows its output: the EQs and the chord resonator.
+      if (eq_taps_ && (node.data.type == ModuleType::Eq || node.data.type == ModuleType::ChordResonator)) {
+        auto& tap = eq_taps_[eq_slot++];
+        if (tap.uid.load(std::memory_order_relaxed) != node.data.uid) {
+          tap.uid.store(0, std::memory_order_release);
+          tap.left.reset();
+          tap.right.reset();
+          tap.uid.store(node.data.uid, std::memory_order_release);
+        }
+        tap.left.push(static_cast<float>(f.l));
+        tap.right.push(static_cast<float>(f.stereo ? f.r : f.l));
+      }
+    }
+    if (eq_taps_)
+      for (; eq_slot < ui::kMaxModules; ++eq_slot) eq_taps_[eq_slot].uid.store(0, std::memory_order_relaxed);
     left = f.l;
     right = f.stereo ? f.r : f.l;
     if (duck_ < 1.0) {
@@ -722,6 +793,7 @@ class Chain {
       case ModuleType::Phaser: return std::make_unique<PhaserModule>();
       case ModuleType::Clipper: return std::make_unique<ClipperModule>();
       case ModuleType::PitchShift: return std::make_unique<PitchShiftModule>();
+      case ModuleType::ChordResonator: return std::make_unique<ChordResonatorModule>();
       default: return std::make_unique<GateModule>();
     }
   }
@@ -835,6 +907,7 @@ class Chain {
       m.was_stereo = false;
       want_control_ = true;
     }
+    m.note = note_;
     if (f.stereo && !m.was_stereo) m.split();
     m.was_stereo = f.stereo;
     if (m.fade == target) {
@@ -855,7 +928,9 @@ class Chain {
   int current_ = 0;
   bool pending_ = false;  // the other path takes over when the output has faded out
   bool want_control_ = false;
+  int note_ = -1;
   ui::GateTrace* gate_traces_ = nullptr;
+  ui::LiveState::EqTap* eq_taps_ = nullptr;
   double sr_ = 48000.0, duck_ = 1.0, duck_step_ = 0.005, fade_step_ = 0.007;
   RouteData routes_[ui::kMaxRoutes] = {};
   int route_count_ = 0;

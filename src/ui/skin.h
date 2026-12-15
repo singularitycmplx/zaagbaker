@@ -20,7 +20,7 @@ namespace zaagbaker::ui {
 
 // Bump when the baking code (or a component's baked titles and grids) changes how images look.
 // Changes to the templates, panel positions and sprite sizes are detected by hash.
-inline constexpr uint32_t kBakeVersion = 11;
+inline constexpr uint32_t kBakeVersion = 12;
 // The settings gear of an oscillator, as a share of its 28 px icon (the drawn size and the baked
 // symbol use the same value).
 inline constexpr double kGearScale = 0.65;

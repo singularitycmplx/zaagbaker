@@ -139,6 +139,11 @@ void Painter::icon(const std::string& name, double cx, double cy, ButtonState st
     const Point a[2] = {{cx - 4.5, cy - 4.5}, {cx + 4.5, cy + 4.5}}, b[2] = {{cx + 4.5, cy - 4.5}, {cx - 4.5, cy + 4.5}};
     r.polyline(a, 2, c, 1.9);
     r.polyline(b, 2, c, 1.9);
+  } else if (name == "pin") {
+    // A round head and its needle.
+    r.circle(cx, cy - 3.0, 3.2, c);
+    const Point needle[] = {{cx, cy - 0.5}, {cx, cy + 6.0}};
+    r.polyline(needle, 2, c, 1.6);
   } else {
     const double d = name == "left" ? 2.5 : -2.5;
     const Point p[3] = {{cx + d, cy - 5}, {cx - d, cy}, {cx + d, cy + 5}};

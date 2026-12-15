@@ -76,7 +76,7 @@ int main() {
   // The clock advanced during the 20 frozen blocks as well as the 20 unfrozen blocks.
   if (live.freeze_preview_held.load() || live.freeze_capture.load() != captured ||
       live.env_pos[0].load() <= held_position + 0.17f) return 9;
-  live.freeze_audition_mode.store(2);
+  live.freeze_audition_mode.store(kFreezeAuditionOff);
   block();
   block(71, true); block(71, false);
   if (live.freeze_capture.load() != captured || live.freeze_rejected_note.load() != 71) return 10;
@@ -91,23 +91,31 @@ int main() {
   block(72, false);
   live.freeze_setup.store(0);
   block();
-  patch.freeze_note = 72;
-  patch.freeze_beat = freeze_capture_beat(next);
+  patch.freezes[0].note = 72;
+  patch.freezes[0].beat = 0.36f;
+  patch.freezes[1] = {73, 0.02f};
   synth->test_patch(patch);
   block(60, true);
   for (int i = 0; i < 20; ++i) block();
   block(72, true);
   const float runtime_position = live.env_pos[0].load();
-  if (std::abs(runtime_position - freeze_envelope_position(patch.freeze_beat, 2, 1)) > 0.001) return 12;
+  if (std::abs(runtime_position - freeze_envelope_position(patch.freezes[0].beat, 2, 1)) > 0.001) return 12;
   for (int i = 0; i < 20; ++i) block();
   if (std::abs(live.env_pos[0].load() - runtime_position) > 0.001f) return 13;
+  block(73, true);
+  if (std::abs(live.env_pos[0].load() - 0.01f) > 0.001f) return 17;
+  block(73, false);
+  if (std::abs(live.env_pos[0].load() - runtime_position) > 0.001f) return 18;
+  block(73, true);
   block(72, false);
+  if (std::abs(live.env_pos[0].load() - 0.01f) > 0.001f) return 19;
+  block(73, false);
   for (int i = 0; i < 20; ++i) block();
   if (live.env_pos[0].load() <= runtime_position) return 14;
   // Removing an assignment while its control is held must consume its pending release,
   // and the same key must become an ordinary playable note afterwards.
   block(72, true);
-  patch.freeze_note = -1;
+  patch.freezes[0].note = -1;
   synth->test_patch(patch);
   block(72, false);
   block(72, true);

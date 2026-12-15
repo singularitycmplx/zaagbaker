@@ -3,5 +3,5 @@
 #include "build_id.h"
 
 namespace zaagbaker {
-inline constexpr char kVersion[] = "0.3.0";
+inline constexpr char kVersion[] = "0.4.0";
 }

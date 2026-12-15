@@ -55,8 +55,8 @@ int main(int argc, char** argv) {
   Patch working, baseline;
   working.name = "Edited"; working.author = "creator"; working.ideal_note = 70;
   baseline.name = "Original"; baseline.author = "creator"; baseline.ideal_note = 42;
-  working.freeze_note = 36; working.freeze_beat = 1.25f;
-  baseline.freeze_note = 37; baseline.freeze_beat = 0.5f;
+  working.freezes[0].note = 36; working.freezes[0].beat = 1.25f;
+  baseline.freezes[0].note = 37; baseline.freezes[0].beat = 0.5f;
   add_oscillator(working, 0, OscKind::Sub);
   add_oscillator(working, 1, OscKind::Blend);
   working.osc[0].phase_sync = true;
@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
   Patch restored;
   if (read != size || !read_patch(restored, body.data(), body.size()) || restored.ideal_note != 70 ||
       !restored.osc[0].phase_sync || restored.osc[0].retrigger_mode != 2 || restored.osc[1].phase_sync ||
-      restored.freeze_note != 36 || restored.freeze_beat != 1.25f) return 8;
+      restored.freezes[0].note != 36 || restored.freezes[0].beat != 1.25f) return 8;
   output.read(name, sizeof(name), &read); if (read != sizeof(name)) return 9;
   output.read(author, sizeof(author), &read); if (read != sizeof(author)) return 10;
   if (!output.get(size) || size <= 0 || size > (1 << 20)) return 11;
@@ -96,11 +96,11 @@ int main(int argc, char** argv) {
   const auto saved = zaagbaker::fxp::decode(body);
   output.read(baseline_name, sizeof(baseline_name), &read);
   if (!saved || read != sizeof(baseline_name) || saved->patch.ideal_note != 42 ||
-      saved->patch.freeze_note != 37 || saved->patch.freeze_beat != 0.5f ||
+       saved->patch.freezes[0].note != 37 || saved->patch.freezes[0].beat != 0.5f ||
       std::string(saved->patch.author) != "creator" || std::string(baseline_name) != "Original") return 12;
   working.phase_sync = true;
   working.retrigger_mode = 2;
-  working.freeze_note = -1;
+  working.freezes[0].note = -1;
   auto old_body = write_patch(working);
   old_body.resize(old_body.size() - (4 + kMaxOscs * 5));
   Stream old;
@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
   if (read != size || !read_patch(restored, body.data(), body.size()) || !restored.osc[0].phase_sync ||
       !restored.osc[1].phase_sync || restored.osc[0].retrigger_mode != 2 || restored.osc[1].retrigger_mode != 2)
     return 15;
+  if (restored.freezes[0].note != -1) return 16;
   component->terminate();
   component->release();
   factory->release();

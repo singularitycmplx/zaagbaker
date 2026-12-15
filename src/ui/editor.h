@@ -3,12 +3,14 @@
 // skin baker and the tests all use this class.
 #pragma once
 
+#include "rack/pitch_bake.h"
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "ui/link_inspector.h"
 #include "ui/link_ui.h"
 #include "ui/preset_browser.h"
 #include "ui/preset_library.h"
@@ -29,6 +31,7 @@ class EditorHost {
   virtual void resize_finished() = 0;
   virtual void open_url(const std::string&) {}   // in the user's web browser
   virtual void copy_text(const std::string&) {}  // to the clipboard
+  virtual void drag_baked_key(int, std::shared_ptr<const dsp::BakeAudio>, int) {}
 };
 
 class Editor final : public EditorModel, private BrowserHost {
@@ -50,7 +53,9 @@ class Editor final : public EditorModel, private BrowserHost {
   void set_note(std::string note) { note_ = std::move(note); }  // under the settings
   bool resizing_by_grip() const { return grip_held_; }
   bool animating_menu() const { return menu_ != nullptr; }
-  bool can_show_announcement() const { return !menu_ && !dialog_ && !popover_ && !browser_ && !special_assignment_popup_; }
+  bool can_show_announcement() const {
+    return !menu_ && !dialog_ && !popover_ && inspectors_.empty() && !browser_ && !special_assignment_popup_;
+  }
   void show_announcement(std::string title, std::string markdown, std::vector<MenuItem> items,
                          std::map<std::string, Image> images = {});
 
@@ -64,6 +69,7 @@ class Editor final : public EditorModel, private BrowserHost {
   // ---- Input, in logical pixels ----
   void press(double x, double y, MouseButton button, bool shift, bool ctrl, double now);
   void drag(double x, double y, bool shift, bool ctrl);
+  void drag_baked_key(int pitch) override;
   void release(double x, double y, MouseButton button);
   void move(double x, double y);
   void leave();
@@ -72,13 +78,14 @@ class Editor final : public EditorModel, private BrowserHost {
   // The Esc key: closes a menu, cancels the popover, or leaves link mode. False if none.
   bool escape();
   bool wants_escape() const {
-    return browser_ || dialog_ || special_assignment_popup_ || macro_start_ || link_env_ >= 0 || popover_ || menu_open() ||
-           (captured_ && captured_->dragging());
+    return browser_ || dialog_ || special_assignment_popup_ || macro_start_ || link_env_ >= 0 || popover_ ||
+           !inspectors_.empty() || menu_open() || (captured_ && captured_->dragging());
   }
   // Any other key. False if nothing here takes it.
   bool key(const KeyEvent& e);
-  // The preset browser is open: the keyboard is ours.
-  bool wants_text() const { return browser_open(); }
+  // The preset browser or a typed link value has the keyboard.
+  bool wants_text() const;
+  bool editing_link() const;
 
   // ---- Picture ----
   // Draws the whole editor with the skin's theme. A skin baked for another size (during a
@@ -110,6 +117,12 @@ class Editor final : public EditorModel, private BrowserHost {
   bool browser_open() const { return browser_ != nullptr && !browser_closing_; }
   BrowserModel* library() { return library_.get(); }  // null until the browser has been opened
   LinkPopover* popover() { return popover_.get(); }
+  // The last inspector opened is the topmost one. Pinned inspectors stay when others open.
+  LinkInspector* inspector() { return inspectors_.empty() ? nullptr : inspectors_.back().get(); }
+  // Right click on a knob or slider that something moves: opens its link inspector. False if nothing does.
+  bool open_inspector(double x, double y);
+  void open_macro_inspector(int macro, double x, double y) override;
+  bool open_link_inspector(const std::string& name, std::vector<int> targets, double x, double y) override;
   // What can be linked on this page, as drawn in link mode.
   std::vector<LinkTarget> link_targets() const;
   Rect grip_bounds() const { return {size_.w - 18.0, size_.h - 18.0, 18, 18}; }
@@ -136,7 +149,11 @@ class Editor final : public EditorModel, private BrowserHost {
   void hover_special_assignment(int note, Rect key) override;
   void edit_special_assignment(const SpecialAssignment& assignment) override;
   void remove_special_assignment(const SpecialAssignment& assignment) override;
-  const SpectrumAnalyser& spectrum() const override { return spectrum_; }
+  const SpectrumAnalyser& spectrum(int uid) const override {
+    for (int i = 0; i < kMaxModules; ++i)
+      if (spectrum_uids_[i] == uid && uid != 0) return spectra_[i];
+    return empty_spectrum_;
+  }
   double sample_rate() const override { return 48000.0; }
   int& choice(const std::string& key) override { return choices_[key]; }
   void relayout() override { rebuild_wanted_ = true; }
@@ -157,16 +174,31 @@ class Editor final : public EditorModel, private BrowserHost {
   void set_ideal_note_mode() override;
   void open_zaag_tools() override;
   void start_envelope_freezer();
+  double freezer_beat() const;            // the wizard's duty cycle slider, in beats
+  void set_freezer_beat(double beats);
+  void start_pitch_baker();
+  BakeBlock pitch_baker_draft() const;                          // the keys the wizard shows
+  std::string set_pitch_baker_draft(const BakeBlock& block);  // "" if taken, else why not
   void close_zaag_tools(bool commit);
   double master() const override;
   void set_master(double norm) override;
   double master_pitch() const override;
   void set_master_pitch(double norm) override;
+  double key_glide() const override;
+  void set_key_glide(double norm) override;
+  bool envelope_override() const override;
+  void set_envelope_override(bool on) override;
+  bool envelope_override_restart() const override;
+  void set_envelope_override_restart(bool on) override;
+  double envelope_override_beats() const override;
+  void set_envelope_override_beats(double beats) override;
   double effective_pitch() const override;
   int suggested_note() const override { return note_guess_.note(); }
   double suggested_confidence() const override { return note_guess_.confidence(); }
   bool key_mapped_pitch() const override;
   void set_key_mapped_pitch(bool enabled) override;
+  bool key_legato() const override;
+  void set_key_legato(bool enabled) override;
   int pitch_algorithm() const override;
   void set_pitch_algorithm(int algorithm) override;
   float master_pitch_setting(int i) const override;
@@ -188,6 +220,7 @@ class Editor final : public EditorModel, private BrowserHost {
   void follow_dialog();  // closes or rebuilds it, once the event that asked is done
   std::map<std::string, SamplePreview> previews_;
   void pull_host_values();
+  void pull_override_values();
   uint64_t path_shape() const;  // changes when the page needs other components
   void follow_path();           // rebuilds if it does
   void flush_edits();
@@ -198,7 +231,8 @@ class Editor final : public EditorModel, private BrowserHost {
   void drop_input();  // forgets what is held or hovered (the components are about to change)
   void drop_special_assignment_popup();
   bool over_special_assignment_zone(double x, double y) const;
-  void show_envelope_freezer();
+  void show_envelope_freezer(int note = -1);
+  void show_pitch_baker();
   void paint_grip(const Painter& p) const;
   void paint_tree(Component& c, const Painter& p, const Rect* viewport);
   std::vector<MenuItem> folded_targets(double x, double y);
@@ -211,6 +245,11 @@ class Editor final : public EditorModel, private BrowserHost {
   void edit_link(int target, double x, double y);  // from the bar
   void open_more(double x, double y);
   void finish_popover();  // takes down a popover that is done
+  LinkInspector* inspector_at(double x, double y) const;  // the topmost one under the pointer
+  void raise_inspector(LinkInspector* inspector);
+  void close_inspector();             // all of them
+  void close_unpinned_inspectors();   // the ones a click away takes down
+  void close_top_inspector();
   void close_popover();   // keeps its changes
   void stop_linking();
   void release_pointers(Component& going);  // forgets pointers into a tree about to go
@@ -265,7 +304,12 @@ class Editor final : public EditorModel, private BrowserHost {
   unsigned blob_generation_ = 0;
   double master_ = 0.8;
   double master_pitch_ = 0.5;
+  double key_glide_ = 0.0;
+  bool envelope_override_ = false;
+  bool envelope_override_restart_ = false;
+  double envelope_override_beats_ = 0.0;
   bool key_mapped_pitch_ = true;
+  bool key_legato_ = false;
   int pitch_algorithm_ = 0;
   float pitch_settings_[kMasterPitchSettings] = {40.0f, 1.0f, 0.0f, 0.0f};
   Page page_ = kHasOscillatorPage ? Page::Oscillators : Page::Signal;
@@ -276,7 +320,9 @@ class Editor final : public EditorModel, private BrowserHost {
   bool settings_open_ = false, can_resize_ = false;
   std::string note_;
   ThemeEditor theme_;
-  SpectrumAnalyser spectrum_;
+  std::unique_ptr<SpectrumAnalyser[]> spectra_ = std::make_unique<SpectrumAnalyser[]>(kMaxModules);
+  std::array<int, kMaxModules> spectrum_uids_{};
+  SpectrumAnalyser empty_spectrum_;
   NoteGuess note_guess_;
   double next_guess_ = 0.0;  // when the note guess is next updated (about four times a second)
   std::vector<Edit> waiting_;  // edits the queue had no room for
@@ -306,6 +352,7 @@ class Editor final : public EditorModel, private BrowserHost {
   int link_env_ = -1;
   std::unique_ptr<LinkBar> bar_;
   std::unique_ptr<LinkPopover> popover_;
+  std::vector<std::unique_ptr<LinkInspector>> inspectors_;  // in drawing order: the back is on top
   double pointer_x_ = -100, pointer_y_ = -100;
   double grip_dx_ = 0, grip_dy_ = 0;
   double now_ = 0.0, last_click_time_ = -10.0, last_click_x_ = 0, last_click_y_ = 0;

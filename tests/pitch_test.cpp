@@ -329,6 +329,19 @@ int main() {
     check(keys.current() == -1 && keys.event(108, false), "disable clears override and consumes release");
     check(!keys.event(84, true), "disabled mapped range plays normally");
   }
+  {
+    rack::PitchGlide glide;
+    check(glide.next(3.0, -1, 100.0) == 3.0, "the pitch knob is not slowed by the glide");
+    double st = 0.0;
+    for (int i = 0; i < 50; ++i) st = glide.next(12.0, 108, 100.0);
+    check(std::fabs(st - 7.5) < 1e-9, "half the glide time is half way to the note");
+    for (int i = 0; i < 50; ++i) st = glide.next(12.0, 108, 100.0);
+    check(st == 12.0, "the glide arrives at the note");
+    st = glide.next(3.0, -1, 100.0);
+    check(st < 12.0 && st > 3.0, "release glides back");
+    check(glide.next(3.0, -1, 0.0) == 3.0, "a glide time of zero jumps");
+    check(glide.next(-12.0, 84, 0.0) == -12.0, "no glide time jumps to a new note");
+  }
   shifter_frequency();
   shifter_level();
   vocoder_pitch();

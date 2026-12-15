@@ -1,4 +1,4 @@
-// DSP building blocks for the ZAAGBAKER Linux engine.
+// DSP building blocks for the ZAAGBAKER engine.
 //
 // DSP building blocks for the synthesis engine; no plug-in SDK dependency.
 
@@ -305,8 +305,8 @@ struct DelayStage {
 //  type 2  bell: Orfanidis-style Butterworth parametric EQ of L sections; the peak
 //          gain at the centre equals the gain exactly and DC / Nyquist are unity.
 //  type 5  high cut, same structure as type 0.
-//  type 6  three RBJ bells (Q = 8 q) at f * 2^(-spread, 0, +spread); the centre gain is
-//          solved so the total peak equals the gain.
+//  type 6  MULTI PEAK: RBJ bells (Q = 8 q) fanned out around f, or above / below it, with a
+//          configurable count and spacing; the centre gain is solved so the peaks reach the gain.
 //  type 8  one matched wide section plus seven narrow RBJ bells (Q = 4 q) at
 //          f * 2^(n * spread / 2), n = -3..3, with gains 0.3 * G * exp(-0.18 n^2).
 //  type 7  comb filter; handled in the time domain by BandFilter.
@@ -319,6 +319,14 @@ struct BandDesign {
   int count = 0;
   Section s[kMaxSections];
 };
+
+// The MULTI PEAK band's spread: how many peaks, how the gaps between them grow, and which way
+// they fan out from the band's frequency.
+constexpr int kMultiPeakMin = 2, kMultiPeakMax = kMaxSections;
+constexpr int kSpreadModeExponential = 0, kSpreadModeLogarithmic = 1, kSpreadModeLinear = 2;
+constexpr int kSpreadModeCount = 3;
+constexpr int kSpreadDirUp = 0, kSpreadDirDown = 1, kSpreadDirCentered = 2;
+constexpr int kSpreadDirCount = 3;
 
 namespace detail {
 
@@ -446,28 +454,64 @@ inline void design_spread8(double f, double gdb, double q, double spread, double
   }
 }
 
-inline void design_flat6(double f, double gdb, double q, double spread, double sr, BandDesign& out) {
+// A peak's place along the spread, from -1 (the lowest) to +1 (the highest), for direction and
+// index: the spacing between adjacent peaks then follows the mode.
+inline double multi_peak_slot(int i, int peaks, int direction) {
+  const double span = std::max(1, peaks - 1);
+  switch (direction) {
+    case kSpreadDirUp: return i / span;
+    case kSpreadDirDown: return -i / span;
+    default: return 2.0 * i / span - 1.0;
+  }
+}
+
+// How the peaks are distributed across that span: exponential gathers them near the band's
+// frequency, logarithmic toward its edges, and linear spaces them evenly.
+inline double multi_peak_shape(double t, int mode) {
+  const double s = t < 0.0 ? -1.0 : 1.0, a = std::abs(t);
+  switch (mode) {
+    case kSpreadModeExponential: return s * std::expm1(2.0 * a) / std::expm1(2.0);
+    case kSpreadModeLogarithmic: return s * std::log1p(8.0 * a) / std::log(9.0);
+    default: return t;
+  }
+}
+
+// A fan of `peaks` bells at f * 2^(octaves), with the spacing shaped by the spread mode. Each
+// bell's gain is solved so that the combined response reaches the set gain at that peak: with
+// the same height on every peak, only the spacing changes between modes.
+inline void design_flat6(double f, double gdb, double q, double spread, int peaks, int spread_mode, int direction,
+                         double sr, BandDesign& out) {
   const double Q = std::min(8.0 * q, 64.0);  // the narrow-bell Q is clamped
   const double fmax = 0.475 * sr;  // neighbour bells are limited to 22.8 kHz at 48 kHz
-  const double fn = std::clamp(f * std::exp2(-spread), 20.0, fmax);
-  const double fp = std::clamp(f * std::exp2(spread), 20.0, fmax);
-  double g = gdb;
-  Section s[3];
-  for (int it = 0; it < 80; ++it) {
-    s[0] = rbj_peak(fn, g, Q, sr);
-    s[1] = rbj_peak(f, g, Q, sr);
-    s[2] = rbj_peak(fp, g, Q, sr);
-    g += (gdb - response_db(s, 3, f, sr)) * 0.9;
+  peaks = std::clamp(peaks, kMultiPeakMin, kMultiPeakMax);
+  const int span = peaks - 1;
+  const double reach = direction == kSpreadDirCentered ? span * 0.5 : static_cast<double>(span);
+  double centres[kMaxSections], gains[kMaxSections], errors[kMaxSections];
+  Section s[kMaxSections];
+  // Peaks that land on top of each other add up, so begin below the target and let each one find
+  // its own gain. The step is bounded: a clash at the frequency limits must not blow it up.
+  const double start = gdb - 20.0 * std::log10(static_cast<double>(peaks));
+  for (int i = 0; i < peaks; ++i) {
+    const double octaves = multi_peak_shape(multi_peak_slot(i, peaks, direction), spread_mode) * reach * spread;
+    centres[i] = std::clamp(f * std::exp2(octaves), 20.0, fmax);
+    gains[i] = start;
   }
-  out.count = 3;
-  for (int i = 0; i < 3; ++i) out.s[i] = s[i];
+  for (int it = 0; it < 160; ++it) {
+    for (int i = 0; i < peaks; ++i) s[i] = rbj_peak(centres[i], gains[i], Q, sr);
+    for (int i = 0; i < peaks; ++i) errors[i] = gdb - response_db(s, peaks, centres[i], sr);
+    for (int i = 0; i < peaks; ++i)
+      gains[i] = std::clamp(gains[i] + std::clamp(errors[i] * 0.5, -6.0, 6.0), -120.0, 120.0);
+  }
+  out.count = peaks;
+  for (int i = 0; i < peaks; ++i) out.s[i] = rbj_peak(centres[i], gains[i], Q, sr);
 }
 
 }  // namespace detail
 
 // Designs the cascade for one band. Types 7 (comb) and unknown types return count 0.
-inline BandDesign design_band(int type, double freq, double gain_db, double q, double slope,
-                              double spread, double sr) {
+inline BandDesign design_band(int type, double freq, double gain_db, double q, double slope, double spread, double sr,
+                              int peaks = 3, int spread_mode = kSpreadModeLinear,
+                              int direction = kSpreadDirCentered) {
   BandDesign d;
   const double f = std::clamp(freq, 10.0, 0.475 * sr);
   q = std::clamp(q, 0.05, 64.0);
@@ -485,7 +529,7 @@ inline BandDesign design_band(int type, double freq, double gain_db, double q, d
         detail::design_bell(f, gain_db, q, slope, sr, d);
       }
       break;
-    case 6: detail::design_flat6(f, gain_db, q, spread, sr, d); break;
+    case 6: detail::design_flat6(f, gain_db, q, spread, peaks, spread_mode, direction, sr, d); break;
     case 8:
     case 9: detail::design_spread8(f, gain_db, q, spread, sr, d); break;
     default: break;
@@ -561,7 +605,8 @@ struct BandFilter {
       comb_mix = std::clamp(static_cast<double>(d.comb_mix), 0.0, 1.0);
       comb_delay = std::clamp(static_cast<int>(sr / std::max(20.0, static_cast<double>(d.freq))), 1, kCombSize - 1);
     } else {
-      const BandDesign design = design_band(d.type, d.freq, d.gain_db, d.q, d.slope, d.spread, sr);
+      const BandDesign design =
+          design_band(d.type, d.freq, d.gain_db, d.q, d.slope, d.spread, sr, d.peaks, d.spread_mode, d.spread_dir);
       if (design.count == 0) {
         active = false;  // unmodelled type
         return;

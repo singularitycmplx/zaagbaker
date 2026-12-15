@@ -75,6 +75,8 @@ class Knob : public Component {
   // If the value is being modulated: writes where it is right now (0..1) and returns true.
   // Shown as a white ring around the knob that follows it.
   std::function<bool(double*)> modulated;
+  // True if a link or macro is routed into this setting: the knob is shown with a faint tint.
+  std::function<bool()> linked;
   int accent = 0;
   bool bipolar = false;  // the coloured arc starts at the centre
   bool hover_value_overlay = false;  // show the value over the knob only while hovered or dragged
@@ -133,6 +135,8 @@ class Slider : public Component {
   void link_targets(std::vector<LinkTarget>& out) const override { if (targets) targets(out); }
   // As Knob::modulated: shown as a white marker on the bar.
   std::function<bool(double*)> modulated;
+  // As Knob::linked: the bar is shown with a faint tint.
+  std::function<bool()> linked;
   // Empty: always usable. When it says no, the slider is greyed out and ignores the mouse.
   std::function<bool()> usable;
   bool active() const { return static_cast<bool>(set) && (!usable || usable()); }

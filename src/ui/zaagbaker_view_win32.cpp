@@ -9,6 +9,9 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <objidl.h>
+#include <ole2.h>
+#include <shlobj.h>
 
 #include <cairo.h>
 
@@ -17,6 +20,8 @@
 #include <string>
 
 #include "ui/zaagbaker_view.h"
+#include "ui/bake_export.h"
+#include "ui/storage.h"
 
 namespace zaagbaker::ui {
 using namespace Steinberg;
@@ -26,6 +31,27 @@ namespace {
 constexpr wchar_t kWindowClass[] = L"ZaagBakerEditorWindow";
 constexpr UINT_PTR kFrameTimer = 1;
 bool g_class_registered = false;
+
+class FileDropSource final : public IDropSource {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid == IID_IUnknown || iid == IID_IDropSource) {
+      *out = static_cast<IDropSource*>(this); AddRef(); return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override { const ULONG n = --refs_; if (!n) delete this; return n; }
+  HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
+    if (escape) return DRAGDROP_S_CANCEL;
+    return (keys & MK_LBUTTON) ? S_OK : DRAGDROP_S_DROP;
+  }
+  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+ private:
+  ULONG refs_ = 1;
+};
 
 // Copies the cairo frame (32-bit BGRX rows, top row first) into the window's device context.
 void present(HDC hdc, cairo_surface_t* surf) {
@@ -125,9 +151,14 @@ LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
       TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
       TrackMouseEvent(&track);  // for WM_MOUSELEAVE
-      if (wp & (MK_LBUTTON | MK_RBUTTON))
+      if (wp & (MK_LBUTTON | MK_RBUTTON)) {
         view->handle_drag(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), (wp & MK_SHIFT) != 0, (wp & MK_CONTROL) != 0);
-      else
+        view->addRef();
+        view->start_pending_file_drag();
+        SetCursor(LoadCursor(nullptr, view->pointer_cursor() ? IDC_HAND : IDC_ARROW));
+        view->release();
+        return 0;
+      } else
         view->handle_move(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
       SetCursor(LoadCursor(nullptr, view->pointer_cursor() ? IDC_HAND : IDC_ARROW));
       return 0;
@@ -235,6 +266,43 @@ LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 }  // namespace
+
+void ZaagBakerView::start_pending_file_drag() {
+  auto audio = std::move(drag_audio_);
+  const int pitch = std::exchange(drag_pitch_, -1), slot = std::exchange(drag_slot_, -1);
+  if (!audio) return;
+  // The shell drag runs a nested message loop; keep the view alive if the host closes it.
+  addRef();
+  const HRESULT initialized = OleInitialize(nullptr);
+  if (SUCCEEDED(initialized)) {
+    GUID id{};
+    wchar_t uuid[40]{};
+    std::error_code ec;
+    const auto dir = config_dir() / "baked-exports";
+    std::filesystem::create_directories(dir, ec);
+    if (!ec && SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, uuid, 40)) {
+      static constexpr const wchar_t* names[] = {L"C", L"Csharp", L"D", L"Dsharp", L"E", L"F", L"Fsharp", L"G", L"Gsharp", L"A", L"Asharp", L"B"};
+      const auto path = dir / (std::wstring(L"ZAAGBAKER-") + names[pitch % 12] + std::to_wstring(pitch / 12 - 1) + L"-" + uuid + L".wav");
+      if (write_bake_wav(path, *audio, slot)) {
+        if (PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str())) {
+          IDataObject* data = nullptr;
+          PCUITEMID_CHILD items[] = {reinterpret_cast<PCUITEMID_CHILD>(item)};
+          if (SUCCEEDED(SHCreateDataObject(nullptr, 1, items, nullptr, IID_IDataObject, reinterpret_cast<void**>(&data)))) {
+            auto* source = new FileDropSource;
+            DWORD effect = DROPEFFECT_NONE;
+            ReleaseCapture();
+            DoDragDrop(data, source, DROPEFFECT_COPY, &effect);
+            source->Release();
+            data->Release();
+          } else editor_.set_note("Could not start sample drag.");
+          CoTaskMemFree(item);
+        } else editor_.set_note("Could not open exported sample.");
+      } else editor_.set_note("Could not write baked sample.");
+    } else editor_.set_note("Could not create baked sample folder.");
+    OleUninitialize();
+  } else editor_.set_note("Could not initialize sample drag.");
+  release();
+}
 
 tresult PLUGIN_API ZaagBakerView::attached(void* parent, FIDString type) {
   if (std::strcmp(type, kPlatformTypeHWND) != 0) return kResultFalse;

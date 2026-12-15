@@ -15,6 +15,7 @@ inline constexpr double kCardHeader = 40;   // a module's title bar, and its hei
 inline constexpr double kConnector = 32;    // between two modules: the wire and the add button
 inline constexpr double kEndCard = 52;      // the oscillators and the output
 inline constexpr double kEnvCard = 176;     // a modulation envelope
+inline constexpr double kFixedCard = 64;    // movement that is not a modulator: beat restart, pitch envelope
 inline constexpr double kColumnTitle = 16;  // the headings above the two columns
 inline constexpr double kRail = 48;         // connector position measured from the lane's left edge
 inline constexpr double kBeside = 56;       // the wire and the add button between two modules in a row
@@ -43,10 +44,12 @@ class ModulatorColumn : public ScrollView {
   void place_content(const Rect& area) override;
 
  private:
-  struct ModCard { EnvelopeView* env; Button* trash; Button* record; Button* cancel; Component* grip = nullptr; Button* play = nullptr; };
+  struct ModCard { EnvelopeView* env; Button* trash; Button* record; Button* cancel; Component* grip = nullptr; Button* play = nullptr;
+                 Button* tune = nullptr; };
   Button* add_;
   int drag_from_ = -1, drop_at_ = -1;  // the card being moved, and where it would land
   std::vector<ModCard> envs_;
+  std::vector<Component*> fixed_;  // above the modulators
 };
 
 class RackColumn;
@@ -59,6 +62,7 @@ class ModuleCard : public Component {
   bool folded() const { return folded_; }
 
   void on_layout() override;
+  void tick(double now) override;
   void scene(StaticScene& s) const override;
   void sprite_needs(SpriteNeeds& n) const override;
   void decorate(const Painter& p) const override;
@@ -84,9 +88,13 @@ class ModuleCard : public Component {
   Button *on_, *fold_, *more_;
   Button* algorithm_ = nullptr;
   EqEditor* eq_ = nullptr;
+  Component* multi_peak_ = nullptr;  // shown while a MULTI PEAK band is picked
   ShaperEditor* shaper_ = nullptr;
   Component* gate_scope_ = nullptr;
   Component* distortion_plot_ = nullptr;
+  Component* chord_plot_ = nullptr;  // the chord resonator's peaks and keys
+  // The chord resonator's menus and switch.
+  Button *chord_ = nullptr, *follow_ = nullptr, *root_ = nullptr, *chord_shape_ = nullptr, *chord_waterfall_ = nullptr;
   Slider* mix_ = nullptr;
   std::vector<Knob*> knobs_;
   Component* shade_ = nullptr;  // dims the controls of a switched-off module

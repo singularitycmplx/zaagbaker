@@ -33,7 +33,14 @@ bool expand_asset(const char* name, const Vars& vars, std::string* out);
 // Returns an empty image on failure.
 Image render_asset(const char* name, const Vars& vars, double w, double h, double scale);
 
-// Changes whenever any template changes.
+// The natural size of an embedded PNG, or false if there is no such asset.
+bool png_size(const char* name, int* w, int* h);
+
+// Rasterises an embedded PNG to w x h logical pixels at `scale` device pixels per logical pixel.
+// The caller keeps the aspect ratio. Returns an empty image on failure.
+Image render_png(const char* name, double w, double h, double scale);
+
+// Changes whenever any template or PNG changes.
 uint64_t assets_hash();
 
 }  // namespace zaagbaker::ui

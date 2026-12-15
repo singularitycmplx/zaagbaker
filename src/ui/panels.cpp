@@ -85,6 +85,33 @@ class EnvelopeDropdown : public Button {
 
 constexpr double kLengthLabel = 34, kSnapLabel = 28, kGridLabel = 27, kModeLabel = 32;
 constexpr double kBeatsWidth = 38, kSnapWidth = 52, kGridWidth = 48;
+
+// The override fader: four quarter-note bands, marked behind the thumb. The numbers sit on the
+// quarter boundaries, so each one lines up with a divider.
+}  // namespace
+
+class OverrideFader : public Slider {
+ public:
+  std::function<std::string()> readout;  // the value, drawn on the bar's right end
+  void paint(const Painter& p) override {
+    Slider::paint(p);
+    const Rect q = bounds_;
+    const double cy = q.y + q.h / 2;
+    const double left = q.x + inset, right = q.x + q.w - inset;
+    if (readout)
+      p.label(right, cy - 9, readout(), 9.5, p.t.text.with(0.75), false, Align::Right);
+    for (int i = 1; i < 4; ++i) {
+      const double x = left + (right - left) * i / 4.0;
+      p.r.fill({x - 0.5, cy - 5, 1, 10}, 0, p.t.bg.with(0.7));
+    }
+    for (int i = 0; i < 4; ++i) {
+      const double x = left + (right - left) * i / 4.0;
+      p.label(x, cy + 13.5, std::to_string(i + 1), 7, p.t.text_dim, true, i == 0 ? Align::Left : Align::Center);
+    }
+  }
+};
+
+namespace {
 }  // namespace
 
 EnvelopeView::EnvelopeView(EditorModel& model, int env, Style style, std::string title)
@@ -248,6 +275,66 @@ void EnvelopeView::paint(const Painter& p) {
   }
 }
 
+// ---- Envelope override ----
+
+namespace {
+// Whether a smooth move of the fader restarts the oscillators. Shown under the override button.
+class RestartCheckbox : public Component {
+ public:
+  explicit RestartCheckbox(EditorModel& model) : model_(model) {}
+  bool interactive() const override { return true; }
+  bool press(const MouseEvent& e) override {
+    if (e.button != MouseButton::Left) return false;
+    model_.set_envelope_override_restart(!model_.envelope_override_restart());
+    return true;
+  }
+  void paint(const Painter& p) override {
+    const bool on = model_.envelope_override_restart();
+    const double label_width = p.r.text_width("RESTART OSC", {8.5, p.t.text, true, Align::Left});
+    const double x = bounds_.x + (bounds_.w - 17 - label_width) / 2, y = bounds_.y + (bounds_.h - 12) / 2;
+    p.r.fill({x, y, 12, 12}, 2, on ? p.t.primary : p.t.text_dim);
+    if (on) {
+      const Point tick[] = {{x + 2.5, y + 6}, {x + 5, y + 9}, {x + 10, y + 3}};
+      p.r.polyline(tick, 3, p.t.on_primary, 1.5);
+    }
+    p.label(x + 17, bounds_.y + bounds_.h / 2 + 3, "RESTART OSC", 8.5, p.t.text, true);
+  }
+  void hash(Hash& h) const override { h.add(model_.envelope_override_restart()); }
+
+ private:
+  EditorModel& model_;
+};
+}  // namespace
+
+EnvelopeOverrideBar::EnvelopeOverrideBar(EditorModel& model) : model_(model) {
+  id = "env.override";
+  toggle_ = &add<Button>();
+  toggle_->id = "env.override.on";
+  toggle_->label = [this] { return std::string("OVERRIDE"); };
+  toggle_->lit = [this] { return model_.envelope_override(); };
+  toggle_->action = [this] { model_.set_envelope_override(!model_.envelope_override()); };
+  fader_ = &add<OverrideFader>();
+  fader_->id = "env.override.slider";
+  fader_->name = "";
+  fader_->norm = [this] { return model_.envelope_override_beats() / kEnvelopeOverrideBeats; };
+  fader_->readout = [this] { return format("%.2f BT", model_.envelope_override_beats()); };
+  fader_->set = [this](double n) { model_.set_envelope_override_beats(n * kEnvelopeOverrideBeats); };
+  restart_ = &add<RestartCheckbox>(model_);
+  restart_->id = "env.override.restart";
+}
+
+void EnvelopeOverrideBar::on_layout() {
+  const Rect b = bounds_;
+  // The button and the checkbox share a column and a width, and the pair is centred on the fader.
+  toggle_->set_bounds({b.x + 8, b.y + 6, 104, 24});
+  restart_->set_bounds({b.x + 8, b.y + 36, 104, 16});
+  fader_->set_bounds({b.x + 128, b.y + 12, b.w - 136, 34});
+}
+
+void EnvelopeOverrideBar::paint(const Painter& p) {
+  p.r.fill({bounds_.x, bounds_.y, bounds_.w, 1}, 0, p.t.text.with(0.10));
+}
+
 // ---- Header ----
 
 namespace {
@@ -377,76 +464,14 @@ void Header::on_layout() {
 }
 
 void Header::decorate(const Painter& p) const {
-  if (model_.classic()) {
-    // The name in two lines, with a saw blade beside it, clear of the preset bar at x = 208.
-    p.label(14, 30, "ZAAG", 24, p.t.text, true);
-    p.label(14, 59, "MAKER.", 24, p.t.primary, true);
-    const Point blade[] = {{105, 11}, {158, 11}, {158, 17}, {152, 30}, {146, 17}, {140, 30}, {134, 17},
-                           {128, 30}, {122, 17}, {116, 30}, {110, 17}, {105, 30}, {105, 11}};
-    p.r.polyline(blade, sizeof blade / sizeof blade[0], p.t.primary, 2);
-    return;
-  }
-
+  if (!model_.classic()) return;  // the standard header's wordmark is part of the baked page
+  // The name in two lines, with a saw blade beside it, clear of the preset bar at x = 208.
+  p.label(14, 30, "ZAAG", 24, p.t.text, true);
+  p.label(14, 59, "MAKER.", 24, p.t.primary, true);
+  const Point blade[] = {{105, 11}, {158, 11}, {158, 17}, {152, 30}, {146, 17}, {140, 30}, {134, 17},
+                         {128, 30}, {122, 17}, {116, 30}, {110, 17}, {105, 30}, {105, 11}};
+  p.r.polyline(blade, sizeof blade / sizeof blade[0], p.t.primary, 2);
 }
-
-// Three slow rising wisps over the loaf. Their live rectangle lets the editor repaint only
-// the logo area while the rest of the interface remains still.
-void Header::paint(const Painter& p) {
-  if (model_.classic()) return;  // the classic logo has no steam
-  const double time = model_.now();
-  const LiveState* live = model_.live();
-  const bool held = live && live->note_held.load(std::memory_order_relaxed);
-  // One stroke per beat, at the host's tempo (120 BPM without one). The blade swings in before
-  // the beat so that it arrives at the Z on the beat, rests there, and swings back out quickly.
-  // Nothing moves while no note is held.
-  double sawing = 0.0;
-  if (held) {
-    const double bpm = live && live->host_bpm.load(std::memory_order_relaxed) > 0.0f
-                           ? static_cast<double>(live->host_bpm.load(std::memory_order_relaxed))
-                           : 120.0;
-    const double beat = std::fmod(std::max(0.0, time) * bpm / 60.0, 1.0);  // 0 on the beat
-    // Longer, eased strokes: the blade starts and stops gently instead of lunging into the letters.
-    constexpr double kLead = 0.45, kHold = 0.15, kOut = 0.30;  // in, rest, out: fractions of a beat
-    constexpr double kTravel = 34.0;  // from the loaf's place to the Z (half the earlier 68 px)
-    const auto ease = [](double t) { return t * t * (3.0 - 2.0 * t); };  // smoothstep: slow at both ends
-    double depth = 0.0;
-    if (beat >= 1.0 - kLead) {
-      depth = ease((beat - (1.0 - kLead)) / kLead);  // arrives at the Z as the beat lands
-    } else if (beat < kHold) {
-      depth = 1.0;
-    } else if (beat < kHold + kOut) {
-      depth = 1.0 - ease((beat - kHold) / kOut);  // leaves
-    }
-    sawing = -kTravel * depth;
-  }
-  // The loaf starts just past the G of ZAAG, so the blade does not touch the letter.
-  if (!p.sprite("logo/loaf", kLogoX + 6 + sawing, kLogoY, 0)) {
-    p.r.fill({kLogoX + 69 + sawing, kLogoY + 13, 56, 15}, 7, rgb(0xE7B977));
-    p.r.stroke({kLogoX + 122 + sawing, kLogoY + 12, 15, 17}, 5, rgb(0xC8444B), 4);
-    const Point teeth[] = {{kLogoX + 69 + sawing, kLogoY + 26}, {kLogoX + 73 + sawing, kLogoY + 29},
-                           {kLogoX + 77 + sawing, kLogoY + 26}, {kLogoX + 81 + sawing, kLogoY + 29},
-                           {kLogoX + 85 + sawing, kLogoY + 26}, {kLogoX + 89 + sawing, kLogoY + 29}};
-    p.r.polyline(teeth, 6, p.t.secondary, 1);
-  }
-  for (int i = 0; i < 3; ++i) {
-    const double phase = std::fmod(std::max(0.0, time) / 4.0 + i / 3.0, 1.0);
-    const double opacity = 0.42 * std::sin(phase * 3.14159265358979323846);
-    Point points[7];
-    for (int k = 0; k < 7; ++k) {
-      const double u = k / 6.0;
-      // The steam stays where it is: only the loaf moves with the stroke.
-      points[k] = {kLogoX + 106.0 + 12.0 * i + 2.0 * std::sin(u * 5.0 + time * 0.7 + i),
-                   kLogoY + 12.0 - phase * 9.0 - u * 7.0};
-    }
-    p.r.polyline(points, 7, p.t.text.with(opacity), 1.4);
-  }
-}
-
-void Header::live_hash(Hash& h) const {
-  h.add(static_cast<long long>(model_.now() * 30.0));
-  h.add(model_.live() && model_.live()->note_held.load(std::memory_order_relaxed));
-}
-void Header::live_rects(std::vector<Rect>& out) const { out.push_back({8, 0, 165, 74}); }
 
 // ---- Oscillators ----
 
@@ -771,6 +796,12 @@ OscPanel::OscPanel(EditorModel& model, int osc, bool compact) : model_(model), o
     slider_->targets = [target_for, control = slider_, param](std::vector<LinkTarget>& out) {
       target_for(control, param, out);
     };
+    slider_->linked = [&model, osc, param] { return links_to(model.preset(), osc_target(osc, param)); };
+  }
+  for (int k = 0; k < 5; ++k) {
+    if (!knobs_[k]) continue;
+    const int param = k == 4 ? OscLevel : OscOctave + k;
+    knobs_[k]->linked = [&model, osc, param] { return links_to(model.preset(), osc_target(osc, param)); };
   }
   // Where an oscillator's setting is right now: the setting plus what moves it, in its own units.
   auto offset_for = [&model, osc, o](int param, double* offset) {

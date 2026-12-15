@@ -57,15 +57,30 @@ class EnvelopeView : public Component {
   double bottom_strip_ = 0.0;
 };
 
+// The envelope override: a fixed footer under the modulators. While on, every envelope's
+// position comes from the fader, which spans four quarter-note beats in quarters.
+class OverrideFader;
+
+class EnvelopeOverrideBar : public Component {
+ public:
+  static constexpr double kHeight = 60;
+  explicit EnvelopeOverrideBar(EditorModel& model);
+  void on_layout() override;
+  void paint(const Painter& p) override;
+
+ private:
+  EditorModel& model_;
+  Button* toggle_;
+  OverrideFader* fader_;
+  Component* restart_;
+};
+
 // The top of the window: preset, page tabs, toolbar and master.
 class Header : public Component {
  public:
   explicit Header(EditorModel& model);
   void on_layout() override;
   void decorate(const Painter& p) const override;
-  void paint(const Painter& p) override;
-  void live_hash(Hash& h) const override;
-  void live_rects(std::vector<Rect>& out) const override;
 
  private:
   EditorModel& model_;
